@@ -62,6 +62,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# jp <want> <kubectl args...>: true when the kubectl output equals want.
+# Polling helpers must re-run kubectl on every attempt, so never pass a "$(...)"
+# to eventually.
+jp() { local want="$1"; shift; [[ "$(kubectl "$@" 2>/dev/null)" == "${want}" ]]; }
 pvc_phase() { kubectl -n "$1" get pvc "${CLAIM}" -o jsonpath='{.status.phase}' 2>/dev/null; }
 pvc_bound() { [[ "$(pvc_phase "$1")" == "Bound" ]]; }
 pvc_gone() { ! kubectl -n "$1" get pvc "${CLAIM}" >/dev/null 2>&1; }
@@ -211,7 +215,7 @@ YAML
 YAML
 } | kubectl apply -f - >/dev/null
 eventually "publisher pod succeeded" \
-  test "$(kubectl -n "${DATA_NS}" get pod publisher -o jsonpath='{.status.phase}')" = Succeeded || {
+  jp Succeeded -n "${DATA_NS}" get pod publisher -o jsonpath='{.status.phase}' || {
   kubectl -n "${DATA_NS}" logs publisher --all-containers || true
   exit 1
 }
@@ -219,7 +223,7 @@ check "${DS1} v1 is Ready" test "$(kubectl get clusterdataset "${DS1}" -o jsonpa
 check "${DS1} defaultVersion is v1" test "$(kubectl get clusterdataset "${DS1}" -o jsonpath='{.spec.defaultVersion}')" = v1
 check "${DS1} v2 stays Preparing" test "$(kubectl get clusterdataset "${DS1}" -o jsonpath='{.spec.versions[1].state}')" = Preparing
 eventually "${DS2} reports one ready version" \
-  test "$(kubectl get clusterdataset "${DS2}" -o jsonpath='{.status.readyVersions}')" = 1
+  jp 1 get clusterdataset "${DS2}" -o jsonpath='{.status.readyVersions}'
 
 log "Projecting the pool into tenant namespaces"
 kubectl create ns "${T1}" >/dev/null
@@ -238,7 +242,7 @@ assert "ro" in pv["mountOptions"] and "vers=3" in pv["mountOptions"], pv
 assert pv["csi"]["volumeHandle"].endswith(sys.argv[2]), pv
 ' "${PVJSON}" "${T1}"
 eventually "pool reports a projected namespace" \
-  test "$(kubectl get clusterdatasetpool "${POOL}" -o jsonpath='{.status.projectedNamespaces}')" -ge 1
+  jp 1 get clusterdatasetpool "${POOL}" -o jsonpath='{.status.projectedNamespaces}'
 
 log "Scenario 1: two datasets from one pool"
 mount_pod "${T1}" ds-pod "[{\"name\":\"${DS1}\",\"mountPath\":\"/data/fineweb\"},{\"name\":\"${DS2}\",\"version\":\"v1\",\"mountPath\":\"/data/wiki\"}]" |
@@ -328,8 +332,8 @@ log "Scenario 7: pool deletion is blocked by datasets"
 kubectl label ns "${T1}" "${SEL_KEY}=${P}" >/dev/null
 eventually "shadow PVC in ${T1} is Bound again" pvc_bound "${T1}"
 kubectl delete clusterdatasetpool "${POOL}" --wait=false >/dev/null
-eventually "pool reports DeletionBlocked" test \
-  "$(kubectl get clusterdatasetpool "${POOL}" -o jsonpath='{.status.conditions[?(@.type=="DeletionBlocked")].status}')" = True
+eventually "pool reports DeletionBlocked" \
+  jp True get clusterdatasetpool "${POOL}" -o jsonpath='{.status.conditions[?(@.type=="DeletionBlocked")].status}'
 check "shadow PVC survives while datasets exist" pvc_bound "${T1}"
 kubectl delete clusterdataset "${DS1}" "${DS2}" >/dev/null
 eventually "pool is deleted after its datasets" bash -c "! kubectl get clusterdatasetpool ${POOL}"
