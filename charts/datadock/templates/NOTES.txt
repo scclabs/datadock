@@ -1,0 +1,12 @@
+datadock {{ .Chart.AppVersion }} is installed in {{ .Release.Namespace }}.
+
+1. Create a ClusterDatasetPool that points at the published/ directory of a
+   read-only export, then register ClusterDatasets on it:
+     https://github.com/scclabs/datadock/tree/main/config/samples
+
+2. Mount datasets by annotating a pod:
+     datadock.scclabs.dev/mounts: '[{"name":"fineweb-edu","version":"v1","mountPath":"/data/fineweb"}]'
+   or every public pool at once:
+     datadock.scclabs.dev/mounts: '[{"pool":"*","mountPath":"/datasets"}]'
+
+Excluded namespaces: {{ include "datadock.excludedNamespaces" . }}

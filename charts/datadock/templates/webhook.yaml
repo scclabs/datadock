@@ -1,0 +1,130 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "datadock.webhookService" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "datadock.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: webhook
+      protocol: TCP
+{{- if not .Values.webhook.certManager.enabled }}
+---
+# Populated and rotated by the built-in cert-controller.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "datadock.certSecret" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+type: Opaque
+{{- else }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "datadock.fullname" . }}-selfsigned
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "datadock.fullname" . }}-webhook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "datadock.certSecret" . }}
+  dnsNames:
+    - {{ include "datadock.webhookService" . }}.{{ .Release.Namespace }}.svc
+    - {{ include "datadock.webhookService" . }}.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: {{ include "datadock.fullname" . }}-selfsigned
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "datadock.mutatingName" . }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+  {{- include "datadock.caInjection" . | nindent 2 }}
+webhooks:
+  - name: pod-mutator.datadock.scclabs.dev
+    admissionReviewVersions: [v1]
+    clientConfig:
+      service:
+        name: {{ include "datadock.webhookService" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /mutate--v1-pod
+    rules:
+      - operations: [CREATE]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [pods]
+    # Only pods asking for datasets reach the webhook, so failurePolicy Fail
+    # never blocks unrelated workloads.
+    matchConditions:
+      - name: has-mounts-annotation
+        expression: >-
+          has(object.metadata.annotations) &&
+          'datadock.scclabs.dev/mounts' in object.metadata.annotations
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: {{ include "datadock.excludedNamespaces" . }}
+    failurePolicy: Fail
+    sideEffects: None
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+    reinvocationPolicy: Never
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ include "datadock.validatingName" . }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+  {{- include "datadock.caInjection" . | nindent 2 }}
+webhooks:
+  - name: vclusterdatasetpool-v1alpha1.datadock.scclabs.dev
+    admissionReviewVersions: [v1]
+    clientConfig:
+      service:
+        name: {{ include "datadock.webhookService" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-datadock-scclabs-dev-v1alpha1-clusterdatasetpool
+    rules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [datadock.scclabs.dev]
+        apiVersions: [v1alpha1]
+        resources: [clusterdatasetpools]
+    failurePolicy: Fail
+    sideEffects: None
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+  - name: vclusterdataset-v1alpha1.datadock.scclabs.dev
+    admissionReviewVersions: [v1]
+    clientConfig:
+      service:
+        name: {{ include "datadock.webhookService" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-datadock-scclabs-dev-v1alpha1-clusterdataset
+    rules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [datadock.scclabs.dev]
+        apiVersions: [v1alpha1]
+        resources: [clusterdatasets]
+    failurePolicy: Fail
+    sideEffects: None
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
