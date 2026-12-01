@@ -1,0 +1,16 @@
+# Data lives at <pool root>/fineweb-edu/v1. Versions start as Preparing;
+# datadock-publish marks them Ready after the directory is published.
+apiVersion: datadock.scclabs.dev/v1alpha1
+kind: ClusterDataset
+metadata:
+  name: fineweb-edu
+spec:
+  displayName: FineWeb-Edu 高质量预训练数据集
+  category: LLM-Pretrain
+  tags: [en, web]
+  poolRef: public-main
+  defaultVersion: v1
+  versions:
+    - version: v1
+      state: Ready
+      size: 1.2TiB

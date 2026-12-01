@@ -1,0 +1,15 @@
+# Mount every public pool available in the namespace (recommended for devbox).
+# Each pool appears at /datasets/<pool>; DATADOCK_DATASETS_DIR=/datasets.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: devbox
+  namespace: ws-demo
+  annotations:
+    datadock.scclabs.dev/mounts: |
+      [{"pool": "*", "mountPath": "/datasets"}]
+spec:
+  containers:
+    - name: dev
+      image: busybox:1.36
+      command: ["sh", "-c", "ls /datasets/*/ && (touch /datasets/x 2>/dev/null || echo read-only) && sleep 3600"]

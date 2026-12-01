@@ -1,6 +1,6 @@
 # DataDock 设计与首期实施方案
 
-> 状态：草案 v0.2（在初版实施方案基础上合并评审意见、整池挂载能力与二期用户自管数据集规划）
+> 状态：v0.3（首期已实现，见 v0.1.0；本文档与代码保持一致）
 
 ## 0. 修订要点（相对初版）
 
@@ -16,7 +16,7 @@
 | 8 | Webhook 不在准入阶段创建资源 | 避免副作用、dryRun 处理和超时问题 |
 | 9 | 引入 ValidatingAdmissionPolicy 保护托管的 PV/PVC | 防止租户删除或篡改 Shadow PVC，或抢先创建同名 PVC |
 | 10 | 新增整池挂载：`{"pool": ...}` | 避免逐个数据集声明挂载 |
-| 11 | 测试拆分为 envtest 与 vcluster e2e 两层 | envtest 不运行 kube-controller-manager，无法完成 PV 绑定、GC 和 Namespace 删除 |
+| 11 | 测试拆分为 envtest 与真实集群 e2e 两层 | envtest 不运行 kube-controller-manager，无法完成 PV 绑定、GC 和 Namespace 删除 |
 | 12 | 规划二期用户自管数据集，首期预留扩展点 | 保证后续扩展不破坏现有 API |
 
 ---
@@ -125,37 +125,41 @@ datadock/
 │       ├── annotations.go                # Annotation/Label 常量与 MountRequest 结构
 │       └── zz_generated.deepcopy.go
 ├── cmd/
-│   ├── manager/main.go                   # Controller + Webhook + Healthz/Metrics
+│   ├── main.go                           # Controller + Webhook + cert-controller + Healthz
 │   └── datadock-publish/main.go          # 数据发布工具（需要读写挂载）
 ├── internal/
-│   ├── projector/                        # 通用投影：(后端路径, 目标 Namespace, 只读) -> PV/PVC，纯函数
 │   ├── naming/                           # 命名、哈希、环境变量名规则
+│   ├── selection/                        # Namespace 选择与系统排除列表
+│   ├── projector/                        # (Pool, Namespace) -> Shadow PV/PVC，纯函数
+│   ├── mounts/                           # Annotation 解析、mountPath 校验
+│   ├── publish/                          # staging -> published 原子发布、current 软链、CR 状态更新
 │   ├── controller/
 │   │   ├── clusterdatasetpool_controller.go
 │   │   └── clusterdataset_controller.go
 │   └── webhook/
-│       ├── pool_validator.go
-│       ├── dataset_validator.go
-│       └── pod_mutator.go
+│       ├── v1/pod_webhook.go             # Pod Mutating Webhook
+│       └── v1alpha1/                     # Pool / Dataset Validating Webhook
 ├── charts/datadock/
 │   ├── Chart.yaml
 │   ├── values.yaml
 │   └── templates/
-│       ├── crds/                         # CRD 放在 templates 下，由 crds.install 开关控制（Helm 不会升级 crds/ 目录下的 CRD）
+│       ├── crds/                         # 由 hack/sync-chart.sh 从 config/crd/bases 生成，crds.install / crds.keep 控制
+│       ├── clusterrole-manager.yaml      # 由 hack/sync-chart.sh 从 config/rbac/role.yaml 生成
 │       ├── deployment.yaml
 │       ├── pdb.yaml
-│       ├── rbac.yaml
-│       ├── service.yaml
-│       ├── webhook.yaml
-│       ├── admission-policy.yaml         # ValidatingAdmissionPolicy（保护托管的 PV/PVC）
-│       └── certmanager.yaml
-├── config/samples/
-├── hack/boilerplate.go.txt
-├── test/
-│   ├── envtest/
-│   └── e2e/                              # 运行在 vcluster（bz1-dev1）上
+│       ├── rbac.yaml                     # 绑定、cert-controller 权限、dataset-viewer / admin
+│       ├── webhook.yaml                  # Service、证书 Secret（或 cert-manager）、两份 WebhookConfiguration
+│       └── admissionpolicy.yaml          # ValidatingAdmissionPolicy（保护托管的 PV/PVC）
+├── config/
+│   ├── crd/bases/                        # make manifests 生成
+│   ├── rbac/role.yaml                    # make manifests 生成
+│   ├── webhook/manifests.yaml            # make manifests 生成（仅供参考，Chart 中的 Webhook 配置手写）
+│   └── samples/
+├── hack/
+│   ├── sync-chart.sh
+│   └── e2e/run.sh                        # 在真实集群上运行的 e2e
 ├── docs/design.md
-├── Dockerfile
+├── Dockerfile                            # 同时打包 /manager 与 /datadock-publish
 ├── Makefile
 ├── go.mod                                # replace github.com/scclabs/datadock/api => ./api
 └── README.md
@@ -163,9 +167,9 @@ datadock/
 
 **多模块注意事项**：
 
-- `controller-gen object` 需要在 `api/` 目录内执行。
+- `controller-gen crd/object` 在 `api/` 目录内执行；`rbac/webhook` 在根模块执行。`make manifests` 会同时运行 `hack/sync-chart.sh`，把 CRD 和 RBAC 同步进 Chart。
 - api 子模块单独打 `api/vX.Y.Z` 标签。
-- Kubebuilder 脚手架默认不支持多模块布局，生成后需要手工调整 Makefile 和 `PROJECT` 文件。
+- Kubebuilder 脚手架默认不支持多模块布局，Makefile 已手工调整；新增 API 仍使用 `kubebuilder create api`，之后把类型移入 `api/` 子模块。
 
 ---
 
@@ -509,7 +513,7 @@ webhooks:
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: NotIn
-          values: [kube-system, kube-public, kube-node-lease, datadock-system]
+          values: [kube-system, kube-public, kube-node-lease, datadock-system]   # systemExcludedNamespaces + Release Namespace
     failurePolicy: Fail          # 只影响带 Annotation 的 Pod
     sideEffects: None
     timeoutSeconds: 5
@@ -517,7 +521,7 @@ webhooks:
     admissionReviewVersions: ["v1"]
 ```
 
-### 7.2 Pod 注入流程（`pod_mutator.go`）
+### 7.2 Pod 注入流程（`internal/webhook/v1/pod_webhook.go`）
 
 1. 如果 Pod 已带有 `injected: "true"`，直接放行。
 2. **一律使用 `req.Namespace`**：通过 `generateName` 创建的 Pod，在准入阶段 `pod.Namespace` 可能为空。
@@ -569,7 +573,8 @@ webhooks:
 - **规则 1**：对带 `datadock.scclabs.dev/managed=true` 标签的 PVC 和 PV，UPDATE 和 DELETE 请求只允许以下身份发起：
   - datadock 控制器的 ServiceAccount；
   - `system:serviceaccount:kube-system:*`（包括 namespace-controller、generic-garbage-collector、persistent-volume-binder、pvc-protection-controller 等）；
-  - `system:kube-controller-manager`。
+  - `system:kube-controller-manager`；
+  - `admissionPolicy.exemptGroups` 中的组（默认 `system:masters`），供管理员修复。
 - **规则 2**：CREATE 名称以 `datadock-pool-` 开头的 PVC，只允许 datadock 控制器的 ServiceAccount 发起。防止租户抢先创建同名 PVC。
 
 **租户直接挂载 Shadow PVC 的情况**：由于 PV 只指向 `published/`，直接挂载能看到的内容与整池挂载完全相同，并不会越权。因此首期**不需要**再拦截这种挂载。
@@ -629,47 +634,45 @@ webhook:
   certManager:
     enabled: false                # false 时使用内置 cert-controller 自签证书并注入 caBundle
 
-systemExcludedNamespaces:
+systemExcludedNamespaces:         # Release 所在 Namespace 会自动追加
   - kube-system
   - kube-public
   - kube-node-lease
-  - datadock-system
 
 admissionPolicy:
   enabled: true                   # 部署第 8 节中的 ValidatingAdmissionPolicy
+  exemptGroups:                   # 允许修复托管 PV/PVC 的管理员组
+    - system:masters
 
 rbac:
   datasetViewer:
     bindAuthenticated: false
 
+metrics:
+  enabled: false                  # 在 :8443 以 HTTPS + authn/authz 暴露 controller-runtime 指标
+  port: 8443
+
 priorityClassName: ""
 pdb:
+  enabled: true
   minAvailable: 1
 
 resources:
   requests: { cpu: 100m, memory: 128Mi }
   limits:   { cpu: 500m, memory: 256Mi }
-
-defaultPools: []
-#  - name: public-main
-#    displayName: "平台默认公共数据集池"
-#    capacity: 100Ti
-#    namespaceSelector:
-#      matchLabels:
-#        workspace.scclabs.dev/enabled: "true"
-#    source:
-#      nfs:
-#        server: "10.0.0.10"
-#        path: "/public/published"
 ```
 
-**证书方案**：默认使用 `open-policy-agent/cert-controller`，自动签发、轮换证书并注入 `caBundle`；也可切换为 cert-manager。不使用 Helm `lookup` 生成自签证书。
+**证书方案**：默认使用 `open-policy-agent/cert-controller`，自动签发、轮换证书写入 `<release>-webhook-cert` Secret（以卷方式挂载），并向 `<release>-mutating`、`<release>-validating` 注入 `caBundle`；证书就绪前 Webhook 服务不启动、readyz 不通过。也可切换为 cert-manager（自签 Issuer + cainjector）。不使用 Helm `lookup` 生成自签证书。
+
+**不在 Chart 中创建 Pool**：初版设想的 `defaultPools` 已移除。CRD 与 CR 同一次安装时，Helm 无法映射尚未注册的 Kind，且 Pool 的 Validating Webhook 在控制器就绪前不可用；Pool 应在安装后通过 `kubectl apply` 或 GitOps 管理。
+
+**发布**：GitHub Release（tag `vX.Y.Z` 或 `vX.Y.Z-rc.N`）发布时，`release.yml` 构建 `linux/amd64,linux/arm64` 镜像推送到 `ghcr.io/scclabs/datadock`，并把 Chart 以同一版本推送到 `oci://ghcr.io/scclabs/charts/datadock`、附加到 Release。PR 与 main 上的 CI 只跑测试、lint 与 `helm lint`，不构建镜像。
 
 ---
 
 ## 12. 可观测性
 
-- **Prometheus 指标**：
+- **Prometheus 指标**（首期只暴露 controller-runtime 内置指标；以下自定义指标列入后续迭代）：
   - `datadock_pool_projected_namespaces{pool}`
   - `datadock_pool_projection_errors_total{pool,reason}`
   - `datadock_webhook_requests_total{result}`
@@ -686,7 +689,7 @@ defaultPools: []
 |---|---|---|
 | 单元测试 | `projector`（CSI/NFS 生成的 PV/PVC 规格、模板渲染）、`naming`（长度和哈希）、`mountPath` 与冲突校验、版本解析、环境变量名 | 表驱动测试 |
 | envtest | CRD 的 CEL 规则（不可变字段、名称约束、版本唯一）、控制器生成的 PV/PVC **对象结构**、Webhook 的注入和拒绝逻辑、`Released` 自愈（手动构造 PV 状态） | envtest **没有** kube-controller-manager：PV 不会绑定，GC 不执行，Namespace 删除一直停在 Terminating。这些行为不在这一层断言 |
-| e2e | 在 bz1-dev1 上用 vcluster 创建测试集群，部署集群内 NFS server 和 csi-driver-nfs，跑真实的绑定、挂载、读取、写入失败、标签移除回收、Namespace 删除回收、ValidatingAdmissionPolicy 拦截 | 节点需要安装 NFS 客户端；Ingress 对外端口为 7443 |
+| e2e | `hack/e2e/run.sh`：在已安装 datadock 的真实集群（bz1-dev1）上，用 csi-driver-nfs 的 StorageClass 申请一块临时目录，由 `datadock-publish` 发布数据，再投影到带测试标签的 Namespace，跑真实的绑定、挂载、读取、写入失败、拒绝、VAP 拦截、`Released` 自愈、标签移除回收、Namespace 删除回收、Pool 删除阻塞 | 所有资源带 `$E2E_PREFIX` 前缀并在退出时清理；Pool 只选择测试标签，不影响集群其他租户 |
 
 **e2e 必须覆盖的场景**：
 
@@ -696,46 +699,47 @@ defaultPools: []
 4. 租户删除 Shadow PVC：被 ValidatingAdmissionPolicy 拒绝。用管理员身份删除后，控制器重建 PVC，并通过 `Released` 自愈重新绑定。
 5. 移除 Namespace 的匹配标签：Pod 运行期间 PVC 处于 Terminating，Pod 删除后 PVC 和 PV 被清理。
 6. 删除 Namespace：残留的 `Released` PV 被回收。
+7. Pool 仍被 Dataset 引用时删除：报告 `DeletionBlocked`，Shadow PVC 保留；删除 Dataset 后 Pool、PVC、PV 一并回收。
 
 ---
 
 ## 14. 执行清单
 
 ### Step 1：脚手架
-- [ ] 设置 remote `git@github.com:scclabs/datadock.git`。
-- [ ] 创建 `api/go.mod`（只依赖 `k8s.io/api`、`k8s.io/apimachinery`）和根目录 `go.mod`（依赖 controller-runtime，并 `replace` 到 `./api`）。Go 和依赖版本都取初始化时的最新稳定版。
-- [ ] Makefile 提供以下目标：`generate`、`manifests`（CRD 输出到 `charts/datadock/templates/crds/`，同时生成 RBAC）、`test`、`test-e2e`、`build`、`docker-build`、`lint`。
+- [x] 设置 remote `git@github.com:scclabs/datadock.git`。
+- [x] 创建 `api/go.mod`（只依赖 `k8s.io/api`、`k8s.io/apimachinery`）和根目录 `go.mod`（依赖 controller-runtime，并 `replace` 到 `./api`）。Go 和依赖版本都取初始化时的最新稳定版。
+- [x] Makefile 提供以下目标：`generate`、`manifests`（生成 CRD、RBAC 并同步到 Chart）、`test`、`test-e2e`、`build`、`docker-build`、`lint`、`helm-lint`、`helm-deploy`。
 
 ### Step 2：API
-- [ ] 按第 5 节实现类型定义、CEL 规则和 PrinterColumns，并运行 `make generate manifests`。
-- [ ] 为 CEL 规则编写 envtest 测试，覆盖不可变字段、名称长度、`current` 保留字和 `defaultVersion` 合法性。
+- [x] 按第 5 节实现类型定义、CEL 规则和 PrinterColumns，并运行 `make generate manifests`。
+- [x] 为 CEL 规则编写 envtest 测试，覆盖不可变字段、名称长度、`current` 保留字和 `defaultVersion` 合法性。
 
 ### Step 3：投影器与控制器
-- [ ] `internal/naming` 和 `internal/projector`（纯函数，带单元测试）。
-- [ ] Pool 控制器：Watch 设置、期望集合计算、漂移修正、`Released` 自愈、回收、Finalizer、status 更新。
-- [ ] Dataset 控制器。
-- [ ] `cmd/manager`：leader election、缓存范围、`--excluded-namespaces` 参数、证书（cert-controller 或 cert-manager）。
+- [x] `internal/naming` 和 `internal/projector`（纯函数，带单元测试）。
+- [x] Pool 控制器：Watch 设置、期望集合计算、漂移修正、`Released` 自愈、回收、Finalizer、status 更新。
+- [x] Dataset 控制器。
+- [x] `cmd/main.go`：leader election、缓存范围、`--excluded-namespaces` 参数、证书（cert-controller 或 cert-manager）。
 
 ### Step 4：Webhook 与准入策略
-- [ ] Pod Mutating Webhook（按第 7.1 和 7.2 节）。
-- [ ] Pool 与 Dataset 的 Validating Webhook（按第 7.3 节）。
-- [ ] ValidatingAdmissionPolicy（按第 8 节）。
+- [x] Pod Mutating Webhook（按第 7.1 和 7.2 节）。
+- [x] Pool 与 Dataset 的 Validating Webhook（按第 7.3 节）。
+- [x] ValidatingAdmissionPolicy（按第 8 节）。
 
 ### Step 5：发布工具
-- [ ] `cmd/datadock-publish`：
+- [x] `cmd/datadock-publish`：
   - `publish <name> <version>`：从 staging rename 到 published，并把版本状态更新为 `Ready`；
   - `set-default`：更新 `current` 软链和 `defaultVersion`；
   - `deprecate`。
 
 ### Step 6：测试
-- [ ] 单元测试与 envtest（按第 13 节）。
-- [ ] 基于 vcluster 的 e2e 测试（按第 13 节中的 6 个场景）。
+- [x] 单元测试与 envtest（按第 13 节）。
+- [x] 真实集群 e2e 测试 `hack/e2e/run.sh`（按第 13 节中的 7 个场景）。
 
 ### Step 7：Chart、CI 与文档
-- [ ] 完善 Helm Chart，通过 `helm lint` 和 `helm template` 校验。
-- [ ] 多阶段构建 Dockerfile，基础镜像用 `gcr.io/distroless/static:nonroot`。
-- [ ] `.github/workflows/ci.yaml`：执行 lint、单元测试、envtest、`helm lint`、构建并推送镜像。
-- [ ] 编写 README 和 `config/samples/`（NFS Pool、JuiceFS Pool、ClusterDataset、两种挂载方式的 Pod 示例）。
+- [x] 完善 Helm Chart，通过 `helm lint` 和 `helm template` 校验。
+- [x] 多阶段构建 Dockerfile，基础镜像用 `gcr.io/distroless/static:nonroot`。
+- [x] `.github/workflows/ci.yml`：lint、单元测试、envtest、生成文件一致性、`helm lint`；`.github/workflows/release.yml`：仅在 GitHub Release 发布时构建并推送镜像与 Chart。
+- [x] 编写 README 和 `config/samples/`（NFS Pool、JuiceFS Pool、ClusterDataset、两种挂载方式的 Pod 示例）。
 
 ---
 

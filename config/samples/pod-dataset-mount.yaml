@@ -1,0 +1,14 @@
+# Mount one dataset version (recommended for training jobs: pin the version).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: train-worker
+  namespace: ws-demo
+  annotations:
+    datadock.scclabs.dev/mounts: |
+      [{"name": "fineweb-edu", "version": "v1", "mountPath": "/dataset/fineweb"}]
+spec:
+  containers:
+    - name: trainer
+      image: busybox:1.36
+      command: ["sh", "-c", "echo $DATASET_FINEWEB_EDU_DIR && ls -la /dataset/fineweb && sleep 3600"]

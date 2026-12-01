@@ -1,0 +1,20 @@
+apiVersion: v2
+name: datadock
+description: >-
+  Kubernetes 公共数据集挂载算子：把共享只读存储按 Namespace 投影为 Shadow PV/PVC，
+  并通过 Pod Annotation 按数据集版本或整池注入只读挂载。
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.30.0-0"
+keywords:
+  - dataset
+  - storage
+  - operator
+home: https://github.com/scclabs/datadock
+sources:
+  - https://github.com/scclabs/datadock
+maintainers:
+  - name: scclabs
+annotations:
+  org.opencontainers.image.source: https://github.com/scclabs/datadock

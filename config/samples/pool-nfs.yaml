@@ -1,0 +1,17 @@
+# Public dataset pool on an in-tree NFS export. path must point at the
+# published/ directory; the export itself should be read-only.
+apiVersion: datadock.scclabs.dev/v1alpha1
+kind: ClusterDatasetPool
+metadata:
+  name: public-main
+spec:
+  displayName: 平台公共数据集池
+  capacity: 200Ti
+  namespaceSelector:
+    matchLabels:
+      workspace.scclabs.dev/enabled: "true"
+  mountOptions: [nfsvers=4.1]
+  source:
+    nfs:
+      server: 10.0.0.10
+      path: /public/published

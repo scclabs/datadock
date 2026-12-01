@@ -1,0 +1,146 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "datadock.fullname" . }}-manager
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "datadock.fullname" . }}-manager
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "datadock.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Webhook configurations are cluster scoped. The built-in cert-controller
+# watches them and injects the caBundle into the two owned by this release.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "datadock.fullname" . }}-webhook-config
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    verbs: [get, list, watch]
+  {{- if not .Values.webhook.certManager.enabled }}
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations]
+    resourceNames: [{{ include "datadock.mutatingName" . }}]
+    verbs: [update, patch]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    resourceNames: [{{ include "datadock.validatingName" . }}]
+    verbs: [update, patch]
+  {{- end }}
+  {{- if .Values.metrics.enabled }}
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "datadock.fullname" . }}-webhook-config
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "datadock.fullname" . }}-webhook-config
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "datadock.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Leader election and the webhook certificate Secret live in the release namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "datadock.fullname" . }}-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+  {{- if not .Values.webhook.certManager.enabled }}
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "datadock.certSecret" . }}]
+    verbs: [update, patch]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "datadock.fullname" . }}-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "datadock.fullname" . }}-manager
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "datadock.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Read-only access to the dataset catalog. Pools and datasets are cluster
+# scoped, so a namespaced RoleBinding to "view" does not grant it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "datadock.fullname" . }}-dataset-viewer
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [datadock.scclabs.dev]
+    resources: [clusterdatasetpools, clusterdatasets]
+    verbs: [get, list, watch]
+{{- if .Values.rbac.datasetViewer.bindAuthenticated }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "datadock.fullname" . }}-dataset-viewer
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "datadock.fullname" . }}-dataset-viewer
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:authenticated
+{{- end }}
+---
+# For platform administrators and the console backend.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "datadock.fullname" . }}-admin
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [datadock.scclabs.dev]
+    resources: [clusterdatasetpools, clusterdatasets]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [datadock.scclabs.dev]
+    resources: [clusterdatasetpools/status, clusterdatasets/status]
+    verbs: [get]
