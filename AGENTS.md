@@ -1,6 +1,6 @@
 # datadock — 开发与 Agent 指南
 
-完整架构、API 契约、部署与 E2E 使用说明见 [README.md](README.md)。
+完整架构、API 契约、部署与 E2E 使用说明见 [README.md](./README.md) 与 [docs/](./docs/)。
 
 ## 项目结构
 

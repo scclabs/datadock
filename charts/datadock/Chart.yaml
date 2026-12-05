@@ -4,8 +4,8 @@ description: >-
   Kubernetes 公共数据集挂载算子：把共享只读存储按 Namespace 投影为 Shadow PV/PVC，
   并通过 Pod Annotation 按数据集版本或整池注入只读挂载。
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.1.1
+appVersion: "0.1.1"
 kubeVersion: ">=1.30.0-0"
 keywords:
   - dataset
