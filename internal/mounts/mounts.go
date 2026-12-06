@@ -178,7 +178,7 @@ func isSystemPath(p string) bool {
 		return true
 	}
 	for sys := range systemPaths {
-		if sys != "/" && strings.HasPrefix(p, sys+"/") {
+		if sys != "/" && Overlap(p, sys) {
 			return true
 		}
 	}
