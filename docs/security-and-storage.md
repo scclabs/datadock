@@ -7,8 +7,8 @@
 | 后端存储 | NFS `ro` export 或只读凭证 | **必需**：只读防线的最终依据 |
 | 目录布局 | PV 根目录仅指向 `published/` | **必需**：隔离 `staging/` 未发布数据 |
 | Pod 安全 | 租户 Namespace 启用 PSA `baseline`/`restricted` | **必需**：防止特权容器重新挂载为读写 |
-| PV / Pod | `Retain`、`ReadOnlyMany`、`ro`、`readOnly: true` | 默认开启 |
-| 准入保护 | ValidatingAdmissionPolicy | 默认开启：禁止非控制器/管理员篡改或删除托管 PV/PVC，并保留 `datadock-pool-*` PVC 命名 |
+| PV / Pod | `Retain`、`ReadOnlyMany`、`ro`、`readOnly: true` | 默认开启，控制器自动修复 PV 只读/回收漂移 |
+| 准入保护 | ValidatingAdmissionPolicy | 默认开启：禁止非控制器/管理员篡改/删除托管 PV/PVC、伪造 `managed=true` 或抢占 `datadock-pool-*` / `pv-datadock-*` 绑定，并强制直接挂载 `datadock-pool-*` 的 Pod 保持 `readOnly: true` |
 
 ## 存储驱动支持
 

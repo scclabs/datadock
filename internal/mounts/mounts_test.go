@@ -37,12 +37,17 @@ func TestParse(t *testing.T) {
 	bad := map[string]string{
 		`{}`: "JSON array",
 		`[]`: "empty",
-		`[{"name":"a","pool":"p","mountPath":"/a"}]`:          "mutually exclusive",
-		`[{"mountPath":"/a"}]`:                                "one of name or pool",
-		`[{"pool":"p","version":"v1","mountPath":"/a"}]`:      "version cannot",
-		`[{"kind":"Dataset","name":"a","mountPath":"/a"}]`:    "not supported",
-		`[{"name":"a","version":"current","mountPath":"/a"}]`: "reserved",
-		`[{"name":"a","mountPath":"/a","extra":1}]`:           "unknown field",
+		`[{"name":"a","pool":"p","mountPath":"/a"}]`:            "mutually exclusive",
+		`[{"mountPath":"/a"}]`:                                  "one of name or pool",
+		`[{"pool":"p","version":"v1","mountPath":"/a"}]`:        "version cannot",
+		`[{"kind":"Dataset","name":"a","mountPath":"/a"}]`:      "not supported",
+		`[{"name":"a","version":"current","mountPath":"/a"}]`:   "reserved",
+		`[{"name":"a","mountPath":"/a","extra":1}]`:             "unknown field",
+		`[{"name":"a","mountPath":"/a"}] {"extra":true}`:        "trailing data",
+		`[{"name":"../secret","mountPath":"/a"}]`:               "valid DNS label",
+		`[{"pool":"../secret","mountPath":"/a"}]`:               "DNS label",
+		`[{"name":"a","version":"../v1","mountPath":"/a"}]`:     "invalid characters",
+		`[{"name":"a","mountPath":"/a","containerNames":[""]}]`: "empty names",
 	}
 	for raw, want := range bad {
 		_, err := Parse(raw)
@@ -50,10 +55,23 @@ func TestParse(t *testing.T) {
 			t.Errorf("%s: want error containing %q, got %v", raw, want, err)
 		}
 	}
+
+	reqs, err := Parse(`[{"name":"fineweb-edu","mountPath":"/d","containerNames":["app","app"]}]`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(reqs[0].ContainerNames) != 1 || reqs[0].ContainerNames[0] != "app" {
+		t.Fatalf("expected deduplicated containerNames, got %v", reqs[0].ContainerNames)
+	}
 }
 
 func TestValidateMountPath(t *testing.T) {
-	for _, p := range []string{"", "data", "/data/", "/a/../b", "/a//b", "/", "/etc", "/proc", "/var/run", `/a\b`, "/a:b"} {
+	for _, p := range []string{
+		"", "data", "/data/", "/a/../b", "/a//b", "/", "/etc", "/etc/passwd",
+		"/etc/kubernetes/admin.conf", "/bin/sh", "/usr/local/bin", "/proc", "/proc/1",
+		"/sys/fs", "/dev/shm", "/run/secrets", "/var/run", "/var/run/secrets",
+		`/a\b`, "/a:b", "/a\nb", "/a\x7fb",
+	} {
 		if ValidateMountPath(p) == nil {
 			t.Errorf("%q should be rejected", p)
 		}

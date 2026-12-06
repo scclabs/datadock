@@ -249,4 +249,32 @@ var _ = Describe("ClusterDatasetPool controller", func() {
 			return apierrors.IsNotFound(err)
 		}, timeout, interval).Should(BeTrue())
 	})
+
+	It("repairs drifted ReadOnlyMany accessModes, Retain policy, and MountOptions on shadow PV", func() {
+		label := "datadock.test/" + uniq("drift")
+		pool := newPool(uniq("pool"), label)
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		ns := newNamespace(uniq("ws"), map[string]string{label: "true"})
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+		Eventually(getPV(pool.Name, ns.Name), timeout, interval).ShouldNot(BeNil())
+
+		By("tampering with PV accessModes, reclaim policy, and mountOptions")
+		Eventually(func(g Gomega) {
+			pv, err := getPV(pool.Name, ns.Name)()
+			g.Expect(err).NotTo(HaveOccurred())
+			pv.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+			pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+			pv.Spec.MountOptions = []string{"rw"}
+			g.Expect(k8sClient.Update(ctx, pv)).To(Succeed())
+		}, timeout, interval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			pv, err := getPV(pool.Name, ns.Name)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pv.Spec.AccessModes).To(Equal([]corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}))
+			g.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimRetain))
+			g.Expect(pv.Spec.MountOptions).To(Equal([]string{"vers=3", "ro"}))
+		}, timeout, interval).Should(Succeed())
+	})
 })

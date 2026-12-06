@@ -21,6 +21,7 @@ package projector
 import (
 	"maps"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -93,16 +94,43 @@ func ForPool(pool *datadockv1alpha1.ClusterDatasetPool, namespace string) Projec
 	return p
 }
 
-// MountOptions de-duplicates options and appends "ro" when requested.
+// MountOptions de-duplicates options, strips any "rw" tokens when readOnly
+// is true, and appends "ro" when requested.
 func MountOptions(opts []string, readOnly bool) []string {
 	out := make([]string, 0, len(opts)+1)
-	for _, o := range opts {
-		if o == "" || slices.Contains(out, o) || (o == "rw" && readOnly) {
+	hasRO := false
+	for _, raw := range opts {
+		if !strings.Contains(raw, ",") {
+			o := strings.TrimSpace(raw)
+			if o == "" || (readOnly && o == "rw") || slices.Contains(out, o) {
+				continue
+			}
+			if o == "ro" {
+				hasRO = true
+			}
+			out = append(out, o)
 			continue
 		}
-		out = append(out, o)
+		var parts []string
+		for tok := range strings.SplitSeq(raw, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "" || (readOnly && t == "rw") {
+				continue
+			}
+			if t == "ro" {
+				hasRO = true
+			}
+			parts = append(parts, t)
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		joined := strings.Join(parts, ",")
+		if !slices.Contains(out, joined) {
+			out = append(out, joined)
+		}
 	}
-	if readOnly && !slices.Contains(out, "ro") {
+	if readOnly && !hasRO {
 		out = append(out, "ro")
 	}
 	return out

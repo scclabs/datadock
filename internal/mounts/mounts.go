@@ -18,11 +18,12 @@ limitations under the License.
 package mounts
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
+	"slices"
 	"strings"
 
 	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
@@ -39,11 +40,15 @@ var systemPaths = map[string]struct{}{
 
 // Parse decodes and statically validates the annotation value.
 func Parse(raw string) ([]datadockv1alpha1.MountRequest, error) {
-	dec := json.NewDecoder(bytes.NewBufferString(raw))
+	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var reqs []datadockv1alpha1.MountRequest
 	if err := dec.Decode(&reqs); err != nil {
 		return nil, fmt.Errorf("%s must be a JSON array of mount requests: %w", datadockv1alpha1.AnnotationMounts, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("%s must contain a single JSON array without trailing data", datadockv1alpha1.AnnotationMounts)
 	}
 	if len(reqs) == 0 {
 		return nil, fmt.Errorf("%s is empty", datadockv1alpha1.AnnotationMounts)
@@ -75,8 +80,31 @@ func Validate(r *datadockv1alpha1.MountRequest) error {
 	if r.Kind != datadockv1alpha1.MountKindClusterDataset {
 		return fmt.Errorf("kind %q is not supported yet; only %s is", r.Kind, datadockv1alpha1.MountKindClusterDataset)
 	}
-	if r.Version == datadockv1alpha1.ReservedVersionCurrent {
-		return fmt.Errorf("version %q is reserved; pin an explicit version", r.Version)
+	if r.Name != "" && !isDNSLabel(r.Name, 63) {
+		return fmt.Errorf("name %q must be a valid DNS label", r.Name)
+	}
+	if r.Pool != "" && r.Pool != datadockv1alpha1.PoolWildcard && !isDNSLabel(r.Pool, 49) {
+		return fmt.Errorf("pool %q must be %q or a DNS label of at most 49 characters", r.Pool, datadockv1alpha1.PoolWildcard)
+	}
+	if r.Version != "" {
+		if r.Version == datadockv1alpha1.ReservedVersionCurrent {
+			return fmt.Errorf("version %q is reserved; pin an explicit version", r.Version)
+		}
+		if !isValidVersion(r.Version) {
+			return fmt.Errorf("version %q contains invalid characters", r.Version)
+		}
+	}
+	if len(r.ContainerNames) > 0 {
+		seen := make([]string, 0, len(r.ContainerNames))
+		for _, cn := range r.ContainerNames {
+			if cn == "" {
+				return errors.New("containerNames must not contain empty names")
+			}
+			if !slices.Contains(seen, cn) {
+				seen = append(seen, cn)
+			}
+		}
+		r.ContainerNames = seen
 	}
 	return ValidateMountPath(r.MountPath)
 }
@@ -90,13 +118,71 @@ func ValidateMountPath(p string) error {
 		return fmt.Errorf("mountPath %q must be absolute", p)
 	case path.Clean(p) != p:
 		return fmt.Errorf("mountPath %q is not clean", p)
-	case strings.ContainsAny(p, "\x00\\:"):
+	case hasForbiddenPathChar(p):
 		return fmt.Errorf("mountPath %q contains a forbidden character", p)
 	}
-	if _, ok := systemPaths[p]; ok {
+	if isSystemPath(p) {
 		return fmt.Errorf("mountPath %q would shadow a system directory", p)
 	}
 	return nil
+}
+
+func isDNSLabel(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		if c == '-' && i > 0 && i < len(s)-1 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isValidVersion(s string) bool {
+	if len(s) == 0 || len(s) > 63 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		if i > 0 && (c == '.' || c == '_' || c == '-') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func hasForbiddenPathChar(p string) bool {
+	for i := range len(p) {
+		c := p[i]
+		if c < 0x20 || c == 0x7f || c == '\\' || c == ':' {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemPath(p string) bool {
+	if _, ok := systemPaths[p]; ok {
+		return true
+	}
+	for sys := range systemPaths {
+		if sys != "/" && strings.HasPrefix(p, sys+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Overlap reports whether two clean absolute paths are equal or nested.

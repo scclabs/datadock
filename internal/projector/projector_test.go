@@ -110,3 +110,11 @@ func TestNFSProjection(t *testing.T) {
 		t.Fatalf("ro must not be added when disabled: %v", pv.Spec.MountOptions)
 	}
 }
+
+func TestMountOptionsStripsRWVariants(t *testing.T) {
+	got := MountOptions([]string{"vers=3,rw", " rw ", "rw", "nconnect=8"}, true)
+	want := []string{"vers=3", "nconnect=8", "ro"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("MountOptions=%v, want %v", got, want)
+	}
+}

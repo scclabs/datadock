@@ -54,15 +54,18 @@ func (v *ClusterDatasetValidator) ValidateUpdate(_ context.Context, oldObj, newO
 		return nil, nil
 	}
 	for _, old := range oldObj.Spec.Versions {
-		if old.State != datadockv1alpha1.VersionStateReady {
+		if old.State != datadockv1alpha1.VersionStateReady && old.State != datadockv1alpha1.VersionStateDeprecated {
 			continue
 		}
 		cur, ok := newObj.FindVersion(old.Version)
 		if !ok {
-			return nil, fmt.Errorf("version %q is Ready and cannot be removed; set it to Deprecated first", old.Version)
+			if old.State == datadockv1alpha1.VersionStateReady {
+				return nil, fmt.Errorf("version %q is Ready and cannot be removed; set it to Deprecated first", old.Version)
+			}
+			continue
 		}
 		if cur.State == datadockv1alpha1.VersionStatePreparing {
-			return nil, fmt.Errorf("version %q is Ready and cannot go back to Preparing; published versions are immutable", old.Version)
+			return nil, fmt.Errorf("version %q is %s and cannot go back to Preparing; published versions are immutable", old.Version, old.State)
 		}
 	}
 	return nil, nil

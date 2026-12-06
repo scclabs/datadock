@@ -67,8 +67,8 @@ func (l Layout) Publish(name, version string) error {
 		return err
 	}
 	src, dst := l.staging(name, version), l.published(name, version)
-	if fi, err := os.Stat(src); err != nil || !fi.IsDir() {
-		return fmt.Errorf("staging directory %s is missing: %w", src, err)
+	if fi, err := os.Lstat(src); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("staging directory %s must be a real directory: %w", src, err)
 	}
 	if _, err := os.Lstat(dst); err == nil {
 		return fmt.Errorf("%s already exists; published versions are immutable", dst)
@@ -88,17 +88,21 @@ func (l Layout) SetCurrent(name, version string) error {
 	if err := Validate(name, version); err != nil {
 		return err
 	}
-	if fi, err := os.Stat(l.published(name, version)); err != nil || !fi.IsDir() {
+	if fi, err := os.Lstat(l.published(name, version)); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("version %s/%s is not published: %w", name, version, err)
 	}
 	dir := filepath.Join(l.Root, "published", name)
-	tmp := filepath.Join(dir, ".current.tmp")
+	tmp := filepath.Join(dir, fmt.Sprintf(".current.tmp.%d", os.Getpid()))
 	_ = os.Remove(tmp)
 	// Relative target so the link resolves inside any mount of the pool.
 	if err := os.Symlink(version, tmp); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, datadockv1alpha1.ReservedVersionCurrent))
+	if err := os.Rename(tmp, filepath.Join(dir, datadockv1alpha1.ReservedVersionCurrent)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // UpdateDataset applies mutate to a ClusterDataset, retrying on conflicts.

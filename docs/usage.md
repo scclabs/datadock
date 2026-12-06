@@ -67,15 +67,16 @@ metadata:
 
 | 字段 | 说明 |
 |---|---|
+| `kind` | 可选，默认为 `ClusterDataset`（`v1alpha1` 仅支持 `ClusterDataset`） |
 | `name` / `pool` | 二选一：数据集名，或池名（`"*"` 表示当前 Namespace 可用的全部公共池，各池位于 `<mountPath>/<pool>`） |
 | `version` | 省略时使用 `spec.defaultVersion`；版本状态必须是 `Ready` 或 `Deprecated`（`Deprecated` 返回 Warning） |
-| `mountPath` | 绝对路径，不能为系统目录（`/`、`/bin`、`/usr`、`/etc` 等），且不能与同 Pod 已有或其它请求路径重叠/嵌套 |
+| `mountPath` | 绝对路径，不能覆盖或落入系统目录（`/`、`/bin`、`/usr`、`/etc`、`/var/run` 等及子路径），且不能与同 Pod 已有或其它请求路径重叠/嵌套 |
 | `containerNames` | 限定注入的容器；默认注入所有 `containers`，`initContainers` 需显式列出 |
 
 ### 注入的环境变量
 
 不覆盖容器已有同名变量：
 
-- 按数据集：`DATASET_<NAME>_DIR`（`-` 替换为 `_` 并转大写）= `mountPath`
-- 按池：`DATADOCK_POOL_<POOL>_DIR` = `mountPath`（`"*"` 时为 `<mountPath>/<pool>`）
+- 按数据集：`DATASET_<NAME>_DIR`（`-` 和 `.` 替换为 `_` 并转大写）= `mountPath`
+- 按池：`DATADOCK_POOL_<POOL>_DIR`（`-` 和 `.` 替换为 `_` 并转大写）= `mountPath`（`"*"` 时为 `<mountPath>/<pool>`）
 - 使用 `"*"`：额外注入 `DATADOCK_DATASETS_DIR` = `mountPath`

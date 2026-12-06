@@ -68,3 +68,19 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestPublishRejectsSymlinkStaging(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	l := Layout{Root: root}
+	parent := filepath.Join(root, "staging", "fineweb-edu")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(parent, "v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Publish("fineweb-edu", "v1"); err == nil {
+		t.Fatal("expected symlink staging directory to be rejected")
+	}
+}
