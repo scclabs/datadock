@@ -277,4 +277,42 @@ var _ = Describe("ClusterDatasetPool controller", func() {
 			g.Expect(pv.Spec.MountOptions).To(Equal([]string{"vers=3", "ro"}))
 		}, timeout, interval).Should(Succeed())
 	})
+
+	It("ignores decoy PVCs carrying managed/pool labels in the same namespace", func() {
+		label := "datadock.test/" + uniq("decoy")
+		pool := newPool(uniq("pool"), label)
+		ns := newNamespace(uniq("ws"), map[string]string{label: "true"})
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+		decoy := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns.Name,
+				Name:      "decoy",
+				Labels: map[string]string{
+					datadockv1alpha1.LabelManaged:  datadockv1alpha1.LabelManagedValue,
+					datadockv1alpha1.LabelPool:     pool.Name,
+					datadockv1alpha1.LabelTargetNS: ns.Name,
+				},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse("1Gi"),
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, decoy)).To(Succeed())
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			pvc, err := getPVC(ns.Name, pool.Name)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pvc.Spec.VolumeName).To(Equal("pv-datadock-" + pool.Name + "-" + ns.Name))
+
+			p := &datadockv1alpha1.ClusterDatasetPool{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), p)).To(Succeed())
+			g.Expect(p.Status.FailedNamespaces).To(BeEmpty())
+			g.Expect(meta.IsStatusConditionTrue(p.Status.Conditions, datadockv1alpha1.PoolConditionReady)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+	})
 })

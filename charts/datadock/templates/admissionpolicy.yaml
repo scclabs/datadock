@@ -20,17 +20,29 @@ spec:
   matchConditions:
     - name: managed-or-reserved
       expression: >-
-        request.operation == 'CREATE'
-        ? ((request.resource.resource == 'persistentvolumeclaims' &&
-            ((has(object.metadata.name) && object.metadata.name.startsWith('datadock-pool-')) ||
-             (has(object.metadata.labels) && 'datadock.scclabs.dev/managed' in object.metadata.labels && object.metadata.labels['datadock.scclabs.dev/managed'] == 'true') ||
-             (has(object.spec.volumeName) && object.spec.volumeName.startsWith('pv-datadock-')))) ||
-           (request.resource.resource == 'persistentvolumes' &&
-            ((has(object.metadata.name) && object.metadata.name.startsWith('pv-datadock-')) ||
-             (has(object.metadata.labels) && 'datadock.scclabs.dev/managed' in object.metadata.labels && object.metadata.labels['datadock.scclabs.dev/managed'] == 'true'))))
-        : (has(oldObject.metadata.labels) &&
+        request.operation == 'DELETE'
+        ? (has(oldObject.metadata.labels) &&
            'datadock.scclabs.dev/managed' in oldObject.metadata.labels &&
            oldObject.metadata.labels['datadock.scclabs.dev/managed'] == 'true')
+        : (request.operation == 'CREATE'
+           ? ((request.resource.resource == 'persistentvolumeclaims' &&
+               ((has(object.metadata.name) && object.metadata.name.startsWith('datadock-pool-')) ||
+                (has(object.metadata.labels) && 'datadock.scclabs.dev/managed' in object.metadata.labels && object.metadata.labels['datadock.scclabs.dev/managed'] == 'true') ||
+                (has(object.spec.volumeName) && object.spec.volumeName.startsWith('pv-datadock-')))) ||
+              (request.resource.resource == 'persistentvolumes' &&
+               ((has(object.metadata.name) && object.metadata.name.startsWith('pv-datadock-')) ||
+                (has(object.metadata.labels) && 'datadock.scclabs.dev/managed' in object.metadata.labels && object.metadata.labels['datadock.scclabs.dev/managed'] == 'true'))))
+           : ((has(oldObject.metadata.labels) &&
+               'datadock.scclabs.dev/managed' in oldObject.metadata.labels &&
+               oldObject.metadata.labels['datadock.scclabs.dev/managed'] == 'true') ||
+              (has(object.metadata.labels) &&
+               'datadock.scclabs.dev/managed' in object.metadata.labels &&
+               object.metadata.labels['datadock.scclabs.dev/managed'] == 'true') ||
+              (request.resource.resource == 'persistentvolumeclaims' &&
+               ((has(object.metadata.name) && object.metadata.name.startsWith('datadock-pool-')) ||
+                (has(object.spec.volumeName) && object.spec.volumeName.startsWith('pv-datadock-')))) ||
+              (request.resource.resource == 'persistentvolumes' &&
+               has(object.metadata.name) && object.metadata.name.startsWith('pv-datadock-'))))
   variables:
     - name: user
       expression: request.userInfo.username

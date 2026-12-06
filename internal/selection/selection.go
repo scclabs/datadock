@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 
 	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
 )
@@ -93,33 +94,30 @@ func SelectsCompiled(pool *datadockv1alpha1.ClusterDatasetPool, sel labels.Selec
 type cachedSelector struct {
 	generation int64
 	rv         string
-	raw        *metav1.LabelSelector
 	compiled   labels.Selector
 }
 
-// SelectorCache caches compiled label selectors per pool to avoid repeated
+// SelectorCache caches compiled label selectors per pool UID to avoid repeated
 // metav1.LabelSelectorAsSelector allocations on hot paths.
 type SelectorCache struct {
 	mu    sync.RWMutex
-	items map[string]cachedSelector
+	items map[types.UID]cachedSelector
 }
 
 const maxSelectorCacheEntries = 4096
 
 // Get returns the compiled selector for pool, compiling and caching it on miss.
+// Synthetic pools without a UID and Generation/ResourceVersion bypass the cache.
 func (c *SelectorCache) Get(pool *datadockv1alpha1.ClusterDatasetPool) (labels.Selector, error) {
-	if c == nil {
+	if c == nil || pool.UID == "" || (pool.Generation <= 0 && pool.ResourceVersion == "") {
 		return PoolSelector(pool)
 	}
 	c.mu.RLock()
-	if entry, ok := c.items[pool.Name]; ok &&
-		entry.generation == pool.Generation &&
-		entry.rv == pool.ResourceVersion &&
-		entry.raw == pool.Spec.NamespaceSelector {
-		c.mu.RUnlock()
+	entry, ok := c.items[pool.UID]
+	c.mu.RUnlock()
+	if ok && entry.generation == pool.Generation && entry.rv == pool.ResourceVersion {
 		return entry.compiled, nil
 	}
-	c.mu.RUnlock()
 
 	sel, err := PoolSelector(pool)
 	if err != nil {
@@ -128,14 +126,13 @@ func (c *SelectorCache) Get(pool *datadockv1alpha1.ClusterDatasetPool) (labels.S
 
 	c.mu.Lock()
 	if c.items == nil {
-		c.items = make(map[string]cachedSelector)
+		c.items = make(map[types.UID]cachedSelector)
 	} else if len(c.items) >= maxSelectorCacheEntries {
 		clear(c.items)
 	}
-	c.items[pool.Name] = cachedSelector{
+	c.items[pool.UID] = cachedSelector{
 		generation: pool.Generation,
 		rv:         pool.ResourceVersion,
-		raw:        pool.Spec.NamespaceSelector,
 		compiled:   sel,
 	}
 	c.mu.Unlock()

@@ -399,8 +399,8 @@ func validateAndAppendPodVolumes(
 	injectedClaims map[string]struct{},
 ) error {
 	for _, v := range pod.Spec.Volumes {
-		if claim, conflict := injectedVols[v.Name]; conflict {
-			return fmt.Errorf("pod already has a volume named %q that is not the datadock claim %q", v.Name, claim)
+		if _, conflict := injectedVols[v.Name]; conflict {
+			return fmt.Errorf("pod already defines reserved datadock volume %q", v.Name)
 		}
 		if v.PersistentVolumeClaim == nil {
 			continue

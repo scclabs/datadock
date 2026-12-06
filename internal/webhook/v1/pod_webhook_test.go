@@ -197,7 +197,7 @@ var _ = Describe("Pod mutator", Ordered, func() {
 			p.Spec.Volumes = []corev1.Volume{{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "scratch", MountPath: "/data/tmp"}}
 		}),
-		Entry("conflicting volume name", tenant, `[{"pool":"pub","mountPath":"/data"}]`, "already has a volume", func(p *corev1.Pod) {
+		Entry("conflicting volume name", tenant, `[{"pool":"pub","mountPath":"/data"}]`, "reserved datadock volume", func(p *corev1.Pod) {
 			p.Spec.Volumes = []corev1.Volume{{Name: "datadock-pool-pub", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 		}),
 		Entry("forged injected annotation bypass", tenant, `[{"name":"fineweb-edu","version":"v2","mountPath":"/d"}]`, "must not be set", func(p *corev1.Pod) {
@@ -214,7 +214,7 @@ var _ = Describe("Pod mutator", Ordered, func() {
 				}},
 			}}
 		}),
-		Entry("sneaky volumeMount referencing reserved volume name", tenant, `[{"name":"llama3-eval","mountPath":"/d"}]`, "already has a volume", func(p *corev1.Pod) {
+		Entry("sneaky volumeMount referencing reserved volume name", tenant, `[{"name":"llama3-eval","mountPath":"/d"}]`, "reserved datadock volume", func(p *corev1.Pod) {
 			p.Spec.Volumes = []corev1.Volume{{
 				Name: "datadock-pool-pub",
 				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{

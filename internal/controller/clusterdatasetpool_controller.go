@@ -110,10 +110,13 @@ func (r *ClusterDatasetPoolReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	wantClaimName := naming.ClaimName(pool.Name)
 	pvcByNS := make(map[string]*corev1.PersistentVolumeClaim, len(pvcs.Items))
 	for i := range pvcs.Items {
 		p := &pvcs.Items[i]
-		pvcByNS[p.Namespace] = p
+		if p.Name == wantClaimName {
+			pvcByNS[p.Namespace] = p
+		}
 	}
 	pvByName := make(map[string]*corev1.PersistentVolume, len(pvs.Items))
 	for i := range pvs.Items {
@@ -123,7 +126,6 @@ func (r *ClusterDatasetPoolReconciler) Reconcile(ctx context.Context, req ctrl.R
 
 	in := statusInput{}
 	wantMountOpts := projector.MountOptions(pool.Spec.MountOptions, !pool.Spec.DisableROMountOption)
-	wantClaimName := naming.ClaimName(pool.Name)
 	for _, ns := range desired {
 		pvName := naming.PVName(pool.Name, ns)
 		bound, err := r.ensureProjection(ctx, pool, ns, pvName, wantClaimName, wantMountOpts, pvByName[pvName], pvcByNS[ns])
@@ -139,7 +141,7 @@ func (r *ClusterDatasetPoolReconciler) Reconcile(ctx context.Context, req ctrl.R
 		}
 	}
 
-	if _, err := r.cleanupOrphansFromLists(ctx, desiredSet, pvcs.Items, pvs.Items); err != nil {
+	if _, err := r.cleanupOrphansFromLists(ctx, wantClaimName, desiredSet, pvcs.Items, pvs.Items); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, r.setStatus(ctx, pool, in)
@@ -363,11 +365,12 @@ func (r *ClusterDatasetPoolReconciler) cleanupOrphans(ctx context.Context, pool 
 			desiredSet[ns] = struct{}{}
 		}
 	}
-	return r.cleanupOrphansFromLists(ctx, desiredSet, pvcs.Items, pvs.Items)
+	return r.cleanupOrphansFromLists(ctx, naming.ClaimName(pool), desiredSet, pvcs.Items, pvs.Items)
 }
 
 func (r *ClusterDatasetPoolReconciler) cleanupOrphansFromLists(
 	ctx context.Context,
+	wantClaimName string,
 	desiredSet map[string]struct{},
 	pvcs []corev1.PersistentVolumeClaim,
 	pvs []corev1.PersistentVolume,
@@ -378,6 +381,9 @@ func (r *ClusterDatasetPoolReconciler) cleanupOrphansFromLists(
 
 	for i := range pvcs {
 		pvc := &pvcs[i]
+		if pvc.Name != wantClaimName {
+			continue
+		}
 		if _, ok := desiredSet[pvc.Namespace]; ok {
 			continue
 		}
