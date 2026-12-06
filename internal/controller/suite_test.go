@@ -95,11 +95,10 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(IndexPoolRef(ctx, mgr)).To(Succeed())
 	Expect((&ClusterDatasetPoolReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		Recorder:  mgr.GetEventRecorder("datadock-test"),
-		Excluded:  selection.NewExcluded([]string{"kube-system", "excluded-ns"}),
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorder("datadock-test"),
+		Excluded: selection.NewExcluded([]string{"kube-system", "excluded-ns"}),
 	}).SetupWithManager(mgr)).To(Succeed())
 	Expect((&ClusterDatasetReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr)).To(Succeed())
 	go func() {

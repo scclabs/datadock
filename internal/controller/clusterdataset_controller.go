@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -27,22 +28,29 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
 )
 
+const defaultDatasetConcurrency = 8
+
 // ClusterDatasetReconciler resolves the pool of a dataset and summarizes its versions.
 type ClusterDatasetReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme                  *runtime.Scheme
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=datadock.scclabs.dev,resources=clusterdatasets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=datadock.scclabs.dev,resources=clusterdatasets/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=datadock.scclabs.dev,resources=clusterdatasets/status,verbs=get;patch
 
 // Reconcile updates the status of one ClusterDataset.
 func (r *ClusterDatasetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -50,7 +58,7 @@ func (r *ClusterDatasetReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.Get(ctx, req.NamespacedName, ds); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	base := ds.DeepCopy()
+	oldStatus := *ds.Status.DeepCopy()
 
 	var ready int32
 	for _, v := range ds.Spec.Versions {
@@ -93,9 +101,11 @@ func (r *ClusterDatasetReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	meta.SetStatusCondition(&ds.Status.Conditions, poolCond)
 	meta.SetStatusCondition(&ds.Status.Conditions, readyCond)
 
-	if equality.Semantic.DeepEqual(base.Status, ds.Status) {
+	if equality.Semantic.DeepEqual(oldStatus, ds.Status) {
 		return ctrl.Result{}, nil
 	}
+	base := ds.DeepCopy()
+	base.Status = oldStatus
 	return ctrl.Result{}, r.Status().Patch(ctx, ds, client.MergeFrom(base))
 }
 
@@ -113,17 +123,55 @@ func (r *ClusterDatasetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return reqs
 	})
+
+	concurrency := r.MaxConcurrentReconciles
+	if concurrency <= 0 {
+		concurrency = defaultDatasetConcurrency
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&datadockv1alpha1.ClusterDataset{}).
-		Watches(&datadockv1alpha1.ClusterDatasetPool{}, byPool).
+		For(&datadockv1alpha1.ClusterDataset{}, builder.WithPredicates(specOrDeletePredicate())).
+		Watches(&datadockv1alpha1.ClusterDatasetPool{}, byPool, builder.WithPredicates(poolRelevantToDatasetPredicate())).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: concurrency}).
 		Named("clusterdataset").
 		Complete(r)
 }
 
-// IndexPoolRef registers the spec.poolRef field index.
+func poolRelevantToDatasetPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPool, ok1 := e.ObjectOld.(*datadockv1alpha1.ClusterDatasetPool)
+			newPool, ok2 := e.ObjectNew.(*datadockv1alpha1.ClusterDatasetPool)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldPool.EffectivePurpose() != newPool.EffectivePurpose() ||
+				oldPool.DeletionTimestamp.IsZero() != newPool.DeletionTimestamp.IsZero()
+		},
+	}
+}
+
+// PoolLabelValue extracts the pool label for field indexing.
+func PoolLabelValue(obj client.Object) []string {
+	if p := obj.GetLabels()[datadockv1alpha1.LabelPool]; p != "" {
+		return []string{p}
+	}
+	return nil
+}
+
+// PoolRefValue extracts spec.poolRef for field indexing.
+func PoolRefValue(obj client.Object) []string {
+	return []string{obj.(*datadockv1alpha1.ClusterDataset).Spec.PoolRef}
+}
+
+// IndexPoolRef registers the controller field indexes (ClusterDataset spec.poolRef
+// and managed PV/PVC pool label indexes).
 func IndexPoolRef(ctx context.Context, mgr ctrl.Manager) error {
-	return mgr.GetFieldIndexer().IndexField(ctx, &datadockv1alpha1.ClusterDataset{}, PoolRefIndex,
-		func(obj client.Object) []string {
-			return []string{obj.(*datadockv1alpha1.ClusterDataset).Spec.PoolRef}
-		})
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &datadockv1alpha1.ClusterDataset{}, PoolRefIndex, PoolRefValue); err != nil {
+		return err
+	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &corev1.PersistentVolume{}, PoolLabelIndex, PoolLabelValue); err != nil {
+		return err
+	}
+	return mgr.GetFieldIndexer().IndexField(ctx, &corev1.PersistentVolumeClaim{}, PoolLabelIndex, PoolLabelValue)
 }

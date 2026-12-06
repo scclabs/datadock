@@ -23,7 +23,6 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - datadock.scclabs.dev
@@ -33,7 +32,6 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - datadock.scclabs.dev
@@ -49,7 +47,6 @@ rules:
   verbs:
   - get
   - patch
-  - update
 - apiGroups:
   - datadock.scclabs.dev
   resources:

@@ -23,3 +23,10 @@ helm install datadock oci://ghcr.io/scclabs/charts/datadock \
 | `rbac.datasetViewer.bindAuthenticated` | `false` | 将 `datadock-dataset-viewer` ClusterRole 绑定到 `system:authenticated` |
 | `metrics.enabled` | `false` | 在 `:8443` 以 HTTPS + authn/authz 暴露 controller-runtime 指标 |
 | `crds.keep` | `true` | 卸载 Chart 时保留 CRD（及所有 Pool/Dataset） |
+
+## 大规模集群调优参数（Manager Flags）
+
+控制器容器默认启用面向千级以上 Namespace/Dataset 规模的客户端与并发配置，也可按需通过额外参数覆盖：
+
+- `--kube-api-qps`（默认 `50`）与 `--kube-api-burst`（默认 `100`）
+- `--max-concurrent-reconciles`（默认 `4`，`ClusterDataset` 控制器按 `max(2x, 8)` 并发）

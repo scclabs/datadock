@@ -249,4 +249,70 @@ var _ = Describe("ClusterDatasetPool controller", func() {
 			return apierrors.IsNotFound(err)
 		}, timeout, interval).Should(BeTrue())
 	})
+
+	It("repairs drifted ReadOnlyMany accessModes, Retain policy, and MountOptions on shadow PV", func() {
+		label := "datadock.test/" + uniq("drift")
+		pool := newPool(uniq("pool"), label)
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		ns := newNamespace(uniq("ws"), map[string]string{label: "true"})
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+		Eventually(getPV(pool.Name, ns.Name), timeout, interval).ShouldNot(BeNil())
+
+		By("tampering with PV accessModes, reclaim policy, and mountOptions")
+		Eventually(func(g Gomega) {
+			pv, err := getPV(pool.Name, ns.Name)()
+			g.Expect(err).NotTo(HaveOccurred())
+			pv.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}
+			pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+			pv.Spec.MountOptions = []string{"rw"}
+			g.Expect(k8sClient.Update(ctx, pv)).To(Succeed())
+		}, timeout, interval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			pv, err := getPV(pool.Name, ns.Name)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pv.Spec.AccessModes).To(Equal([]corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}))
+			g.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(Equal(corev1.PersistentVolumeReclaimRetain))
+			g.Expect(pv.Spec.MountOptions).To(Equal([]string{"vers=3", "ro"}))
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("ignores decoy PVCs carrying managed/pool labels in the same namespace", func() {
+		label := "datadock.test/" + uniq("decoy")
+		pool := newPool(uniq("pool"), label)
+		ns := newNamespace(uniq("ws"), map[string]string{label: "true"})
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+
+		decoy := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: ns.Name,
+				Name:      "decoy",
+				Labels: map[string]string{
+					datadockv1alpha1.LabelManaged:  datadockv1alpha1.LabelManagedValue,
+					datadockv1alpha1.LabelPool:     pool.Name,
+					datadockv1alpha1.LabelTargetNS: ns.Name,
+				},
+			},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceStorage: resource.MustParse("1Gi"),
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, decoy)).To(Succeed())
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			pvc, err := getPVC(ns.Name, pool.Name)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pvc.Spec.VolumeName).To(Equal("pv-datadock-" + pool.Name + "-" + ns.Name))
+
+			p := &datadockv1alpha1.ClusterDatasetPool{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pool), p)).To(Succeed())
+			g.Expect(p.Status.FailedNamespaces).To(BeEmpty())
+			g.Expect(meta.IsStatusConditionTrue(p.Status.Conditions, datadockv1alpha1.PoolConditionReady)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+	})
 })

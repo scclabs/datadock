@@ -197,9 +197,36 @@ var _ = Describe("Pod mutator", Ordered, func() {
 			p.Spec.Volumes = []corev1.Volume{{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "scratch", MountPath: "/data/tmp"}}
 		}),
-		Entry("conflicting volume name", tenant, `[{"pool":"pub","mountPath":"/data"}]`, "already has a volume", func(p *corev1.Pod) {
+		Entry("conflicting volume name", tenant, `[{"pool":"pub","mountPath":"/data"}]`, "reserved datadock volume", func(p *corev1.Pod) {
 			p.Spec.Volumes = []corev1.Volume{{Name: "datadock-pool-pub", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 		}),
+		Entry("forged injected annotation bypass", tenant, `[{"name":"fineweb-edu","version":"v2","mountPath":"/d"}]`, "must not be set", func(p *corev1.Pod) {
+			p.Annotations[datadockv1alpha1.AnnotationInjected] = "true"
+		}),
+		Entry("forged resolved annotation", tenant, `[{"name":"llama3-eval","mountPath":"/d"}]`, "must not be set", func(p *corev1.Pod) {
+			p.Annotations[datadockv1alpha1.AnnotationResolved] = "[]"
+		}),
+		Entry("sneaky writable volume referencing shadow claim", tenant, `[{"name":"llama3-eval","mountPath":"/d"}]`, "referencing datadock claim", func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{{
+				Name: "sneaky",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: "datadock-pool-pub", ReadOnly: false,
+				}},
+			}}
+		}),
+		Entry("sneaky volumeMount referencing reserved volume name", tenant, `[{"name":"llama3-eval","mountPath":"/d"}]`, "reserved datadock volume", func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{{
+				Name: "datadock-pool-pub",
+				VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: "datadock-pool-pub", ReadOnly: false,
+				}},
+			}}
+			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{
+				Name: "datadock-pool-pub", MountPath: "/evil", ReadOnly: false,
+			}}
+		}),
+		Entry("system subdirectory mountPath", tenant, `[{"pool":"pub","mountPath":"/etc/passwd"}]`, "system directory", nil),
+		Entry("path traversal dataset name", tenant, `[{"name":"../secret","mountPath":"/d"}]`, "valid DNS label", nil),
 	)
 })
 
@@ -220,6 +247,29 @@ var _ = Describe("CRD validating webhooks", func() {
 		err := k8sClient.Create(ctx, p)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("only {pool} and {namespace}"))
+	})
+
+	It("rejects rw mountOptions, unclean NFS paths, and incomplete CSI secret refs", func() {
+		pRW := pool("rw-pool")
+		pRW.Spec.MountOptions = []string{"vers=3,rw"}
+		err := k8sClient.Create(ctx, pRW)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring(`must not contain "rw"`))
+
+		pNFS := pool("bad-nfs-path")
+		pNFS.Spec.Source.NFS.Path = "/public/../secret"
+		err = k8sClient.Create(ctx, pNFS)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("clean absolute path"))
+
+		pCSI := pool("bad-csi-secret")
+		pCSI.Spec.Source = datadockv1alpha1.PoolVolumeSource{CSI: &datadockv1alpha1.CSIPoolSource{
+			Driver:               "csi.juicefs.com",
+			NodePublishSecretRef: &corev1.SecretReference{Name: "secret-only"},
+		}}
+		err = k8sClient.Create(ctx, pCSI)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("must specify both name and namespace"))
 	})
 
 	It("requires an existing pool", func() {
@@ -253,5 +303,11 @@ var _ = Describe("CRD validating webhooks", func() {
 		cur.Spec.Versions[0].State = datadockv1alpha1.VersionStateDeprecated
 		cur.Spec.Versions = cur.Spec.Versions[:1]
 		Expect(k8sClient.Update(ctx, cur)).To(Succeed())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(d), cur)).To(Succeed())
+		cur.Spec.Versions[0].State = datadockv1alpha1.VersionStatePreparing
+		err = k8sClient.Update(ctx, cur)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("cannot go back to Preparing"))
 	})
 })

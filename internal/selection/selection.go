@@ -19,10 +19,12 @@ package selection
 
 import (
 	"fmt"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 
 	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
 )
@@ -63,10 +65,7 @@ func PoolSelector(pool *datadockv1alpha1.ClusterDatasetPool) (labels.Selector, e
 // Selects reports whether a public pool should be projected into ns.
 // Terminating namespaces are never selected.
 func Selects(pool *datadockv1alpha1.ClusterDatasetPool, ns *corev1.Namespace, excluded Excluded) (bool, error) {
-	if pool.EffectivePurpose() != datadockv1alpha1.PoolPurposePublic {
-		return false, nil
-	}
-	if excluded.Has(ns.Name) || ns.DeletionTimestamp != nil {
+	if !PoolAndNamespaceEligible(pool, ns, excluded) {
 		return false, nil
 	}
 	sel, err := PoolSelector(pool)
@@ -74,4 +73,68 @@ func Selects(pool *datadockv1alpha1.ClusterDatasetPool, ns *corev1.Namespace, ex
 		return false, err
 	}
 	return sel.Matches(labels.Set(ns.Labels)), nil
+}
+
+// PoolAndNamespaceEligible checks non-selector constraints on pool and ns.
+func PoolAndNamespaceEligible(pool *datadockv1alpha1.ClusterDatasetPool, ns *corev1.Namespace, excluded Excluded) bool {
+	if pool.EffectivePurpose() != datadockv1alpha1.PoolPurposePublic {
+		return false
+	}
+	return !excluded.Has(ns.Name) && ns.DeletionTimestamp == nil
+}
+
+// SelectsCompiled checks whether pool (with pre-compiled selector sel) selects ns.
+func SelectsCompiled(pool *datadockv1alpha1.ClusterDatasetPool, sel labels.Selector, ns *corev1.Namespace, excluded Excluded) bool {
+	if !PoolAndNamespaceEligible(pool, ns, excluded) {
+		return false
+	}
+	return sel.Matches(labels.Set(ns.Labels))
+}
+
+type cachedSelector struct {
+	generation int64
+	rv         string
+	compiled   labels.Selector
+}
+
+// SelectorCache caches compiled label selectors per pool UID to avoid repeated
+// metav1.LabelSelectorAsSelector allocations on hot paths.
+type SelectorCache struct {
+	mu    sync.RWMutex
+	items map[types.UID]cachedSelector
+}
+
+const maxSelectorCacheEntries = 4096
+
+// Get returns the compiled selector for pool, compiling and caching it on miss.
+// Synthetic pools without a UID and Generation/ResourceVersion bypass the cache.
+func (c *SelectorCache) Get(pool *datadockv1alpha1.ClusterDatasetPool) (labels.Selector, error) {
+	if c == nil || pool.UID == "" || (pool.Generation <= 0 && pool.ResourceVersion == "") {
+		return PoolSelector(pool)
+	}
+	c.mu.RLock()
+	entry, ok := c.items[pool.UID]
+	c.mu.RUnlock()
+	if ok && entry.generation == pool.Generation && entry.rv == pool.ResourceVersion {
+		return entry.compiled, nil
+	}
+
+	sel, err := PoolSelector(pool)
+	if err != nil {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.items == nil {
+		c.items = make(map[types.UID]cachedSelector)
+	} else if len(c.items) >= maxSelectorCacheEntries {
+		clear(c.items)
+	}
+	c.items[pool.UID] = cachedSelector{
+		generation: pool.Generation,
+		rv:         pool.ResourceVersion,
+		compiled:   sel,
+	}
+	c.mu.Unlock()
+	return sel, nil
 }

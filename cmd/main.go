@@ -28,6 +28,8 @@ import (
 
 	"github.com/open-policy-agent/cert-controller/pkg/rotator"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -71,6 +73,9 @@ type options struct {
 	certRotation                     bool
 	certSecret, certServiceName      string
 	mutatingWebhook, validatingHooks string
+	kubeAPIQPS                       float64
+	kubeAPIBurst                     int
+	maxConcurrentReconciles          int
 }
 
 func main() {
@@ -94,6 +99,10 @@ func main() {
 		"MutatingWebhookConfiguration to inject the CA into.")
 	flag.StringVar(&o.validatingHooks, "validating-webhook-configuration", "datadock-validating",
 		"ValidatingWebhookConfiguration to inject the CA into.")
+	flag.Float64Var(&o.kubeAPIQPS, "kube-api-qps", 50, "Maximum QPS to the Kubernetes API server from this client.")
+	flag.IntVar(&o.kubeAPIBurst, "kube-api-burst", 100, "Maximum burst for throttle from this client.")
+	flag.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
+		"Maximum concurrent reconciles for the pool controller.")
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -112,14 +121,25 @@ func run(o options) error {
 	}
 	excluded := selection.NewExcluded(splitList(o.excludedNamespaces))
 	webhooksEnabled := os.Getenv("ENABLE_WEBHOOKS") != "false"
+	certNamespace := os.Getenv("POD_NAMESPACE")
+	if webhooksEnabled && o.certRotation && certNamespace == "" {
+		return fmt.Errorf("POD_NAMESPACE must be set when --cert-rotation is enabled")
+	}
 
 	metricsOpts := metricsserver.Options{BindAddress: o.metricsAddr, SecureServing: o.secureMetrics, TLSOpts: tlsOpts}
 	if o.secureMetrics {
 		metricsOpts.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
-	managed := labels.SelectorFromSet(labels.Set{datadockv1alpha1.LabelManaged: datadockv1alpha1.LabelManagedValue})
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restCfg := ctrl.GetConfigOrDie()
+	if o.kubeAPIQPS > 0 {
+		restCfg.QPS = float32(o.kubeAPIQPS)
+	}
+	if o.kubeAPIBurst > 0 {
+		restCfg.Burst = o.kubeAPIBurst
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:  scheme,
 		Metrics: metricsOpts,
 		WebhookServer: webhook.NewServer(webhook.Options{
@@ -128,11 +148,7 @@ func run(o options) error {
 		HealthProbeBindAddress: o.probeAddr,
 		LeaderElection:         o.enableLeaderElection,
 		LeaderElectionID:       "datadock.scclabs.dev",
-		// Only datadock's own volumes are cached; the cluster may hold many more.
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.PersistentVolume{}:      {Label: managed},
-			&corev1.PersistentVolumeClaim{}: {Label: managed},
-		}},
+		Cache:                  buildCacheOptions(webhooksEnabled && o.certRotation, certNamespace, o.certSecret),
 	})
 	if err != nil {
 		return fmt.Errorf("create manager: %w", err)
@@ -140,37 +156,34 @@ func run(o options) error {
 
 	ctx := ctrl.SetupSignalHandler()
 	if err := controller.IndexPoolRef(ctx, mgr); err != nil {
-		return fmt.Errorf("index poolRef: %w", err)
+		return fmt.Errorf("index objects: %w", err)
 	}
 	if err := (&controller.ClusterDatasetPoolReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Scheme:    mgr.GetScheme(),
-		Recorder:  mgr.GetEventRecorder("datadock-controller"),
-		Excluded:  excluded,
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		Recorder:                mgr.GetEventRecorder("datadock-controller"),
+		Excluded:                excluded,
+		MaxConcurrentReconciles: o.maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup clusterdatasetpool controller: %w", err)
 	}
 	if err := (&controller.ClusterDatasetReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		MaxConcurrentReconciles: max(o.maxConcurrentReconciles*2, 8),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup clusterdataset controller: %w", err)
 	}
 
 	certsReady := make(chan struct{})
 	if webhooksEnabled && o.certRotation {
-		ns := os.Getenv("POD_NAMESPACE")
-		if ns == "" {
-			return fmt.Errorf("POD_NAMESPACE must be set when --cert-rotation is enabled")
-		}
 		if err := rotator.AddRotator(mgr, &rotator.CertRotator{
-			SecretKey:      types.NamespacedName{Namespace: ns, Name: o.certSecret},
+			SecretKey:      types.NamespacedName{Namespace: certNamespace, Name: o.certSecret},
 			CertDir:        o.webhookCertPath,
 			CAName:         "datadock-ca",
 			CAOrganization: "scclabs",
-			DNSName:        fmt.Sprintf("%s.%s.svc", o.certServiceName, ns),
-			ExtraDNSNames:  []string{fmt.Sprintf("%s.%s.svc.cluster.local", o.certServiceName, ns)},
+			DNSName:        fmt.Sprintf("%s.%s.svc", o.certServiceName, certNamespace),
+			ExtraDNSNames:  []string{fmt.Sprintf("%s.%s.svc.cluster.local", o.certServiceName, certNamespace)},
 			IsReady:        certsReady,
 			Webhooks: []rotator.WebhookInfo{
 				{Name: o.mutatingWebhook, Type: rotator.Mutating},
@@ -242,4 +255,83 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+func buildCacheOptions(scopeCertSecret bool, certNamespace, certSecret string) cache.Options {
+	managed := labels.SelectorFromSet(labels.Set{datadockv1alpha1.LabelManaged: datadockv1alpha1.LabelManagedValue})
+	byObject := map[client.Object]cache.ByObject{
+		&corev1.PersistentVolume{}: {
+			Label:     managed,
+			Transform: transformPV,
+		},
+		&corev1.PersistentVolumeClaim{}: {
+			Label:     managed,
+			Transform: transformPVC,
+		},
+		&corev1.Namespace{}: {
+			Transform: transformNamespace,
+		},
+	}
+	if scopeCertSecret && certNamespace != "" && certSecret != "" {
+		byObject[&corev1.Secret{}] = cache.ByObject{
+			Namespaces: map[string]cache.Config{certNamespace: {}},
+			Field:      fields.OneTermEqualSelector("metadata.name", certSecret),
+			Transform:  stripMetadataTransform,
+		}
+	}
+	return cache.Options{
+		DefaultTransform: stripMetadataTransform,
+		ByObject:         byObject,
+	}
+}
+
+func stripMetadataTransform(obj any) (any, error) {
+	if acc, ok := obj.(metav1.Object); ok {
+		acc.SetManagedFields(nil)
+		if ann := acc.GetAnnotations(); ann != nil {
+			delete(ann, corev1.LastAppliedConfigAnnotation)
+			if len(ann) == 0 {
+				acc.SetAnnotations(nil)
+			}
+		}
+	}
+	return obj, nil
+}
+
+func transformNamespace(obj any) (any, error) {
+	if _, err := stripMetadataTransform(obj); err != nil {
+		return nil, err
+	}
+	if ns, ok := obj.(*corev1.Namespace); ok {
+		ns.Annotations = nil
+		ns.Finalizers = nil
+		ns.Spec = corev1.NamespaceSpec{}
+		ns.Status = corev1.NamespaceStatus{}
+	}
+	return obj, nil
+}
+
+func transformPV(obj any) (any, error) {
+	if _, err := stripMetadataTransform(obj); err != nil {
+		return nil, err
+	}
+	if pv, ok := obj.(*corev1.PersistentVolume); ok {
+		pv.Annotations = nil
+		pv.Status.Message = ""
+		pv.Status.Reason = ""
+	}
+	return obj, nil
+}
+
+func transformPVC(obj any) (any, error) {
+	if _, err := stripMetadataTransform(obj); err != nil {
+		return nil, err
+	}
+	if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+		pvc.Annotations = nil
+		pvc.Spec.Resources = corev1.VolumeResourceRequirements{}
+		pvc.Spec.Selector = nil
+		pvc.Status = corev1.PersistentVolumeClaimStatus{Phase: pvc.Status.Phase}
+	}
+	return obj, nil
 }

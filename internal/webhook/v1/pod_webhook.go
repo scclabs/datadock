@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 
@@ -65,9 +66,10 @@ func SetupPodWebhookWithManager(mgr ctrl.Manager, excluded selection.Excluded) e
 // It never creates objects: a pod whose shadow claim is not there yet stays
 // Pending until the controller projects the pool.
 type PodMutator struct {
-	Client   client.Reader
-	Decoder  admission.Decoder
-	Excluded selection.Excluded
+	Client    client.Reader
+	Decoder   admission.Decoder
+	Excluded  selection.Excluded
+	selectors selection.SelectorCache
 }
 
 // entry is one resolved volumeMount.
@@ -84,9 +86,18 @@ func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admissio
 	if err := m.Decoder.Decode(req, pod); err != nil {
 		return admission.Errored(http.StatusBadRequest, err)
 	}
+	if _, forgedInjected := pod.Annotations[datadockv1alpha1.AnnotationInjected]; forgedInjected {
+		return admission.Denied(fmt.Sprintf("%s is managed by datadock and must not be set on pod creation", datadockv1alpha1.AnnotationInjected))
+	}
+	if _, forgedResolved := pod.Annotations[datadockv1alpha1.AnnotationResolved]; forgedResolved {
+		return admission.Denied(fmt.Sprintf("%s is managed by datadock and must not be set on pod creation", datadockv1alpha1.AnnotationResolved))
+	}
 	raw, ok := pod.Annotations[datadockv1alpha1.AnnotationMounts]
-	if !ok || pod.Annotations[datadockv1alpha1.AnnotationInjected] == "true" {
+	if !ok {
 		return admission.Allowed("")
+	}
+	if req.Namespace == "" {
+		return admission.Denied("pod namespace is required")
 	}
 
 	entries, warnings, err := m.resolve(ctx, req.Namespace, raw)
@@ -221,7 +232,7 @@ func (m *PodMutator) resolveAllPools(ctx context.Context, ns *corev1.Namespace, 
 		if !p.DeletionTimestamp.IsZero() {
 			continue
 		}
-		ok, err := selection.Selects(p, ns, m.Excluded)
+		ok, err := m.selectsPool(p, ns)
 		if err != nil || !ok {
 			continue
 		}
@@ -259,7 +270,7 @@ func (m *PodMutator) usablePool(ctx context.Context, ns *corev1.Namespace, name 
 	if !pool.DeletionTimestamp.IsZero() {
 		return nil, deny("ClusterDatasetPool %q is being deleted", name)
 	}
-	ok, err := selection.Selects(pool, ns, m.Excluded)
+	ok, err := m.selectsPool(pool, ns)
 	if err != nil {
 		return nil, deny("ClusterDatasetPool %q: %v", name, err)
 	}
@@ -269,28 +280,59 @@ func (m *PodMutator) usablePool(ctx context.Context, ns *corev1.Namespace, name 
 	return pool, nil
 }
 
-// checkConflicts rejects duplicate datasets, env names and overlapping paths.
+func (m *PodMutator) selectsPool(pool *datadockv1alpha1.ClusterDatasetPool, ns *corev1.Namespace) (bool, error) {
+	if !selection.PoolAndNamespaceEligible(pool, ns, m.Excluded) {
+		return false, nil
+	}
+	sel, err := m.selectors.Get(pool)
+	if err != nil {
+		return false, err
+	}
+	return selection.SelectsCompiled(pool, sel, ns, m.Excluded), nil
+}
+
+// checkConflicts rejects duplicate datasets, env names and overlapping paths
+// in O(E * depth) time using an exact/ancestor path table.
 func checkConflicts(entries []entry) error {
-	datasets := map[string]bool{}
-	envs := map[string]bool{}
-	for i, e := range entries {
+	if len(entries) <= 1 {
+		return nil
+	}
+	datasets := make(map[string]struct{}, len(entries))
+	envs := make(map[string]struct{}, len(entries))
+	exactPaths := make(map[string]string, len(entries))
+	ancestorPaths := make(map[string]string, len(entries))
+
+	for _, e := range entries {
 		if e.dataset != "" {
-			if datasets[e.dataset] {
+			if _, exists := datasets[e.dataset]; exists {
 				return deny("ClusterDataset %q is requested more than once", e.dataset)
 			}
-			datasets[e.dataset] = true
+			datasets[e.dataset] = struct{}{}
 		}
-		if envs[e.env] {
+		if _, exists := envs[e.env]; exists {
 			return deny("mounts produce the environment variable %s more than once", e.env)
 		}
-		envs[e.env] = true
+		envs[e.env] = struct{}{}
 		if e.resolved.Kind == kindPoolRoot {
 			// Not a mount: only an environment variable for the parent directory.
 			continue
 		}
-		for _, o := range entries[i+1:] {
-			if o.resolved.Kind != kindPoolRoot && mounts.Overlap(e.resolved.MountPath, o.resolved.MountPath) {
-				return deny("mountPath %q overlaps %q", e.resolved.MountPath, o.resolved.MountPath)
+		mp := e.resolved.MountPath
+		if prev, exists := exactPaths[mp]; exists {
+			return deny("mountPath %q overlaps %q", mp, prev)
+		}
+		if child, exists := ancestorPaths[mp]; exists {
+			return deny("mountPath %q overlaps %q", mp, child)
+		}
+		for dir := path.Dir(mp); dir != "/"; dir = path.Dir(dir) {
+			if prev, exists := exactPaths[dir]; exists {
+				return deny("mountPath %q overlaps %q", mp, prev)
+			}
+		}
+		exactPaths[mp] = mp
+		for dir := path.Dir(mp); dir != "/"; dir = path.Dir(dir) {
+			if _, exists := ancestorPaths[dir]; !exists {
+				ancestorPaths[dir] = mp
 			}
 		}
 	}
@@ -299,61 +341,26 @@ func checkConflicts(entries []entry) error {
 
 // inject mutates the pod in place.
 func inject(pod *corev1.Pod, entries []entry) error {
-	// Volumes: one per pool.
-	for _, e := range entries {
-		if e.resolved.Kind == kindPoolRoot {
-			continue
-		}
-		name := naming.VolumeName(e.resolved.Pool)
-		claim := naming.ClaimName(e.resolved.Pool)
-		idx := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == name })
-		if idx >= 0 {
-			v := pod.Spec.Volumes[idx]
-			if v.PersistentVolumeClaim == nil || v.PersistentVolumeClaim.ClaimName != claim {
-				return fmt.Errorf("pod already has a volume named %q that is not the datadock claim %q", name, claim)
-			}
-			pod.Spec.Volumes[idx].PersistentVolumeClaim.ReadOnly = true
-			continue
-		}
-		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
-			Name: name,
-			VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-				ClaimName: claim, ReadOnly: true,
-			}},
-		})
+	poolOrder, injectedVols, injectedClaims := collectPoolVolumes(entries)
+	if err := validateAndAppendPodVolumes(pod, poolOrder, injectedVols, injectedClaims); err != nil {
+		return err
 	}
 
-	for _, e := range entries {
-		targets, err := targetContainers(pod, e.containers)
-		if err != nil {
-			return err
-		}
-		for _, c := range targets {
-			if e.resolved.Kind != kindPoolRoot {
-				for _, vm := range c.VolumeMounts {
-					if mounts.Overlap(vm.MountPath, e.resolved.MountPath) {
-						return fmt.Errorf("container %q already mounts %q, which overlaps %q", c.Name, vm.MountPath, e.resolved.MountPath)
-					}
-				}
-				c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
-					Name:      naming.VolumeName(e.resolved.Pool),
-					MountPath: e.resolved.MountPath,
-					SubPath:   e.resolved.SubPath,
-					ReadOnly:  true,
-				})
-			}
-			if !slices.ContainsFunc(c.Env, func(v corev1.EnvVar) bool { return v.Name == e.env }) {
-				c.Env = append(c.Env, corev1.EnvVar{Name: e.env, Value: e.resolved.MountPath})
-			}
-		}
+	idx, err := indexPodContainers(pod, injectedVols)
+	if err != nil {
+		return err
 	}
 
 	resolved := make([]datadockv1alpha1.ResolvedMount, 0, len(entries))
 	for _, e := range entries {
+		if err := injectEntry(idx, e); err != nil {
+			return err
+		}
 		if e.resolved.Kind != kindPoolRoot {
 			resolved = append(resolved, e.resolved)
 		}
 	}
+
 	data, err := json.Marshal(resolved)
 	if err != nil {
 		return err
@@ -366,32 +373,141 @@ func inject(pod *corev1.Pod, entries []entry) error {
 	return nil
 }
 
-// targetContainers returns pointers to the containers to inject.
-func targetContainers(pod *corev1.Pod, names []string) ([]*corev1.Container, error) {
-	var out []*corev1.Container
-	if len(names) == 0 {
-		for i := range pod.Spec.Containers {
-			out = append(out, &pod.Spec.Containers[i])
+func collectPoolVolumes(entries []entry) ([]string, map[string]string, map[string]struct{}) {
+	var poolOrder []string
+	injectedVols := make(map[string]string)
+	injectedClaims := make(map[string]struct{})
+	for _, e := range entries {
+		if e.resolved.Kind == kindPoolRoot {
+			continue
 		}
-		return out, nil
-	}
-	for _, n := range names {
-		found := false
-		for i := range pod.Spec.Containers {
-			if pod.Spec.Containers[i].Name == n {
-				out = append(out, &pod.Spec.Containers[i])
-				found = true
-			}
-		}
-		for i := range pod.Spec.InitContainers {
-			if pod.Spec.InitContainers[i].Name == n {
-				out = append(out, &pod.Spec.InitContainers[i])
-				found = true
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("containerNames: container %q not found", n)
+		name := naming.VolumeName(e.resolved.Pool)
+		claim := naming.ClaimName(e.resolved.Pool)
+		if _, seen := injectedVols[name]; !seen {
+			injectedVols[name] = claim
+			injectedClaims[claim] = struct{}{}
+			poolOrder = append(poolOrder, e.resolved.Pool)
 		}
 	}
-	return out, nil
+	return poolOrder, injectedVols, injectedClaims
+}
+
+func validateAndAppendPodVolumes(
+	pod *corev1.Pod,
+	poolOrder []string,
+	injectedVols map[string]string,
+	injectedClaims map[string]struct{},
+) error {
+	for _, v := range pod.Spec.Volumes {
+		if _, conflict := injectedVols[v.Name]; conflict {
+			return fmt.Errorf("pod already defines reserved datadock volume %q", v.Name)
+		}
+		if v.PersistentVolumeClaim == nil {
+			continue
+		}
+		if _, conflict := injectedClaims[v.PersistentVolumeClaim.ClaimName]; conflict {
+			return fmt.Errorf("pod already has a volume referencing datadock claim %q", v.PersistentVolumeClaim.ClaimName)
+		}
+		if strings.HasPrefix(v.PersistentVolumeClaim.ClaimName, naming.ClaimPrefix) && !v.PersistentVolumeClaim.ReadOnly {
+			return fmt.Errorf("pod volume %q references datadock claim %q without readOnly=true", v.Name, v.PersistentVolumeClaim.ClaimName)
+		}
+	}
+	for _, name := range poolOrder {
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+			Name: naming.VolumeName(name),
+			VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+				ClaimName: naming.ClaimName(name), ReadOnly: true,
+			}},
+		})
+	}
+	return nil
+}
+
+type containerIndex struct {
+	all               []*corev1.Container
+	byName            map[string]*corev1.Container
+	preExistingMounts map[*corev1.Container]int
+	existingEnvs      map[*corev1.Container]map[string]struct{}
+}
+
+func indexPodContainers(pod *corev1.Pod, injectedVols map[string]string) (*containerIndex, error) {
+	total := len(pod.Spec.Containers) + len(pod.Spec.InitContainers)
+	idx := &containerIndex{
+		all:               make([]*corev1.Container, 0, len(pod.Spec.Containers)),
+		byName:            make(map[string]*corev1.Container, total),
+		preExistingMounts: make(map[*corev1.Container]int, total),
+		existingEnvs:      make(map[*corev1.Container]map[string]struct{}, total),
+	}
+	register := func(c *corev1.Container, regular bool) error {
+		for _, vm := range c.VolumeMounts {
+			if _, reserved := injectedVols[vm.Name]; reserved {
+				return fmt.Errorf("container %q already mounts reserved datadock volume %q", c.Name, vm.Name)
+			}
+		}
+		if regular {
+			idx.all = append(idx.all, c)
+		}
+		idx.byName[c.Name] = c
+		idx.preExistingMounts[c] = len(c.VolumeMounts)
+		if len(c.Env) > 0 {
+			envSet := make(map[string]struct{}, len(c.Env))
+			for _, ev := range c.Env {
+				envSet[ev.Name] = struct{}{}
+			}
+			idx.existingEnvs[c] = envSet
+		}
+		return nil
+	}
+	for i := range pod.Spec.Containers {
+		if err := register(&pod.Spec.Containers[i], true); err != nil {
+			return nil, err
+		}
+	}
+	for i := range pod.Spec.InitContainers {
+		if err := register(&pod.Spec.InitContainers[i], false); err != nil {
+			return nil, err
+		}
+	}
+	return idx, nil
+}
+
+func injectEntry(idx *containerIndex, e entry) error {
+	var targets []*corev1.Container
+	if len(e.containers) == 0 {
+		targets = idx.all
+	} else {
+		targets = make([]*corev1.Container, 0, len(e.containers))
+		for _, n := range e.containers {
+			c, ok := idx.byName[n]
+			if !ok {
+				return fmt.Errorf("containerNames: container %q not found", n)
+			}
+			targets = append(targets, c)
+		}
+	}
+	for _, c := range targets {
+		if e.resolved.Kind != kindPoolRoot {
+			for _, vm := range c.VolumeMounts[:idx.preExistingMounts[c]] {
+				if mounts.Overlap(vm.MountPath, e.resolved.MountPath) {
+					return fmt.Errorf("container %q already mounts %q, which overlaps %q", c.Name, vm.MountPath, e.resolved.MountPath)
+				}
+			}
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+				Name:      naming.VolumeName(e.resolved.Pool),
+				MountPath: e.resolved.MountPath,
+				SubPath:   e.resolved.SubPath,
+				ReadOnly:  true,
+			})
+		}
+		envSet := idx.existingEnvs[c]
+		if _, exists := envSet[e.env]; !exists {
+			if envSet == nil {
+				envSet = make(map[string]struct{}, 4)
+				idx.existingEnvs[c] = envSet
+			}
+			envSet[e.env] = struct{}{}
+			c.Env = append(c.Env, corev1.EnvVar{Name: e.env, Value: e.resolved.MountPath})
+		}
+	}
+	return nil
 }
