@@ -488,7 +488,7 @@ func injectEntry(idx *containerIndex, e entry) error {
 	for _, c := range targets {
 		if e.resolved.Kind != kindPoolRoot {
 			for _, vm := range c.VolumeMounts[:idx.preExistingMounts[c]] {
-				if mounts.Overlap(vm.MountPath, e.resolved.MountPath) {
+				if mounts.Overlap(path.Clean(vm.MountPath), e.resolved.MountPath) {
 					return fmt.Errorf("container %q already mounts %q, which overlaps %q", c.Name, vm.MountPath, e.resolved.MountPath)
 				}
 			}

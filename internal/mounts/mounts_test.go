@@ -69,7 +69,7 @@ func TestValidateMountPath(t *testing.T) {
 	for _, p := range []string{
 		"", "data", "/data/", "/a/../b", "/a//b", "/", "/etc", "/etc/passwd",
 		"/etc/kubernetes/admin.conf", "/bin/sh", "/usr/local/bin", "/proc", "/proc/1",
-		"/sys/fs", "/dev/shm", "/run/secrets", "/var/run", "/var/run/secrets",
+		"/sys/fs", "/dev/shm", "/run/secrets", "/var", "/var/run", "/var/run/secrets",
 		`/a\b`, "/a:b", "/a\nb", "/a\x7fb",
 	} {
 		if ValidateMountPath(p) == nil {
