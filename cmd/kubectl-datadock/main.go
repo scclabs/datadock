@@ -56,7 +56,20 @@ const cliUsage = `Usage:
   kubectl datadock migrate-check <old-pool> <new-pool>
 `
 
-var defaultExcludedNS = []string{"kube-system", "kube-public", "kube-node-lease"}
+const (
+	defaultExcludedFlag = "kube-system,kube-public,kube-node-lease,datadock-system"
+	podListPageSize     = 500
+)
+
+func parseExcluded(raw string) selection.Excluded {
+	var out []string
+	for p := range strings.SplitSeq(raw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return selection.NewExcluded(out)
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -193,35 +206,44 @@ func runUsage(ctx context.Context, c client.Client, out io.Writer, args []string
 		version = fs.Arg(1)
 	}
 
-	pods := &corev1.PodList{}
-	var opts []client.ListOption
-	if *namespace != "" {
-		opts = append(opts, client.InNamespace(*namespace))
-	}
-	if err := c.List(ctx, pods, opts...); err != nil {
-		return err
-	}
-
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "NAMESPACE\tPOD\tPHASE\tVERSION\tMOUNT_PATH\tNODE")
 	count := 0
-	for i := range pods.Items {
-		p := &pods.Items[i]
-		raw := p.Annotations[datadockv1alpha1.AnnotationResolved]
-		if raw == "" {
-			continue
+	var continueToken string
+	for {
+		pods := &corev1.PodList{}
+		opts := []client.ListOption{client.Limit(podListPageSize)}
+		if *namespace != "" {
+			opts = append(opts, client.InNamespace(*namespace))
 		}
-		var resolved []datadockv1alpha1.ResolvedMount
-		if err := json.Unmarshal([]byte(raw), &resolved); err != nil {
-			continue
+		if continueToken != "" {
+			opts = append(opts, client.Continue(continueToken))
 		}
-		for _, r := range resolved {
-			if r.Kind == *kind && r.Name == dataset && (version == "" || r.Version == version) {
-				_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					p.Namespace, p.Name, p.Status.Phase, r.Version, r.MountPath, p.Spec.NodeName)
-				count++
+		if err := c.List(ctx, pods, opts...); err != nil {
+			return err
+		}
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			raw := p.Annotations[datadockv1alpha1.AnnotationResolved]
+			if raw == "" {
+				continue
+			}
+			var resolved []datadockv1alpha1.ResolvedMount
+			if err := json.Unmarshal([]byte(raw), &resolved); err != nil {
+				continue
+			}
+			for _, r := range resolved {
+				if r.Kind == *kind && r.Name == dataset && (version == "" || r.Version == version) {
+					_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+						p.Namespace, p.Name, p.Status.Phase, r.Version, r.MountPath, p.Spec.NodeName)
+					count++
+				}
 			}
 		}
+		if pods.Continue == "" {
+			break
+		}
+		continueToken = pods.Continue
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -235,6 +257,7 @@ func runDoctor(ctx context.Context, c client.Client, out io.Writer, args []strin
 	namespace := fs.String("namespace", "", "namespace to inspect")
 	podName := fs.String("pod", "", "pod name to inspect (requires --namespace)")
 	poolName := fs.String("pool", "", "pool name to inspect")
+	excludedRaw := fs.String("excluded-namespaces", defaultExcludedFlag, "comma separated excluded namespaces")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -262,7 +285,9 @@ func runDoctor(ctx context.Context, c client.Client, out io.Writer, args []strin
 	}
 
 	if *namespace != "" {
-		nsIssues, err := doctorNamespace(ctx, c, out, pools.Items, *namespace, *poolName, *podName)
+		nsIssues, err := doctorNamespace(
+			ctx, c, out, pools.Items, *namespace, *poolName, *podName, parseExcluded(*excludedRaw),
+		)
 		if err != nil {
 			return err
 		}
@@ -278,12 +303,12 @@ func runDoctor(ctx context.Context, c client.Client, out io.Writer, args []strin
 func doctorNamespace(
 	ctx context.Context, c client.Client, out io.Writer,
 	pools []datadockv1alpha1.ClusterDatasetPool, namespace, poolName, podName string,
+	excluded selection.Excluded,
 ) (int, error) {
 	ns := &corev1.Namespace{}
 	if err := c.Get(ctx, types.NamespacedName{Name: namespace}, ns); err != nil {
 		return 0, fmt.Errorf("get namespace %q: %w", namespace, err)
 	}
-	excluded := selection.NewExcluded(defaultExcludedNS)
 	issues := 0
 	for i := range pools {
 		p := &pools[i]
@@ -346,6 +371,7 @@ func runValidate(ctx context.Context, c client.Client, out io.Writer, args []str
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	file := fs.String("f", "", "YAML/JSON manifest file (Pod, Deployment, StatefulSet, DaemonSet, Job, CronJob)")
 	namespace := fs.String("namespace", "default", "target namespace when manifest omits metadata.namespace")
+	excludedRaw := fs.String("excluded-namespaces", defaultExcludedFlag, "comma separated excluded namespaces")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -379,7 +405,7 @@ func runValidate(ctx context.Context, c client.Client, out io.Writer, args []str
 			return err
 		}
 	}
-	excluded := selection.NewExcluded(defaultExcludedNS)
+	excluded := parseExcluded(*excludedRaw)
 	for _, r := range reqs {
 		if err := validateMountRequest(ctx, c, out, r, nsName, ns, nsExists, excluded); err != nil {
 			return err
@@ -534,10 +560,15 @@ func validateClusterDatasetMount(
 }
 
 func runMigrateCheck(ctx context.Context, c client.Client, out io.Writer, args []string) error {
-	if len(args) != 2 {
+	fs := flag.NewFlagSet("migrate-check", flag.ContinueOnError)
+	excludedRaw := fs.String("excluded-namespaces", defaultExcludedFlag, "comma separated excluded namespaces")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
 		return fmt.Errorf("usage: migrate-check <old-pool> <new-pool>")
 	}
-	oldName, newName := args[0], args[1]
+	oldName, newName := fs.Arg(0), fs.Arg(1)
 	oldPool := &datadockv1alpha1.ClusterDatasetPool{}
 	if err := c.Get(ctx, types.NamespacedName{Name: oldName}, oldPool); err != nil {
 		return fmt.Errorf("get old pool %q: %w", oldName, err)
@@ -560,7 +591,7 @@ func runMigrateCheck(ctx context.Context, c client.Client, out io.Writer, args [
 	if err := c.List(ctx, nsList); err != nil {
 		return err
 	}
-	excluded := selection.NewExcluded(defaultExcludedNS)
+	excluded := parseExcluded(*excludedRaw)
 	var missingNS []string
 	for i := range nsList.Items {
 		ns := &nsList.Items[i]
@@ -590,22 +621,33 @@ func runMigrateCheck(ctx context.Context, c client.Client, out io.Writer, args [
 	}
 	_, _ = fmt.Fprintf(out, "[INFO] ClusterDatasets still referencing %q: %d\n", oldName, oldDS)
 
-	pods := &corev1.PodList{}
-	if err := c.List(ctx, pods); err != nil {
-		return err
-	}
 	activePods := 0
-	for i := range pods.Items {
-		p := &pods.Items[i]
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-			continue
+	var continueToken string
+	for {
+		pods := &corev1.PodList{}
+		opts := []client.ListOption{client.Limit(podListPageSize)}
+		if continueToken != "" {
+			opts = append(opts, client.Continue(continueToken))
 		}
-		for _, v := range p.Spec.Volumes {
-			if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == naming.ClaimName(oldName) {
-				activePods++
-				break
+		if err := c.List(ctx, pods, opts...); err != nil {
+			return err
+		}
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			for _, v := range p.Spec.Volumes {
+				if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == naming.ClaimName(oldName) {
+					activePods++
+					break
+				}
 			}
 		}
+		if pods.Continue == "" {
+			break
+		}
+		continueToken = pods.Continue
 	}
 	if activePods > 0 {
 		_, _ = fmt.Fprintf(out, "[WARN] %d active pod(s) still mount shadow PVC of %q\n", activePods, oldName)

@@ -28,6 +28,11 @@ import (
 const (
 	metricNamespace = "datadock"
 	labelPool       = "pool"
+
+	// maxDeprecatedMetricSeries caps distinct (dataset, version) series to
+	// protect Prometheus memory on large clusters.
+	maxDeprecatedMetricSeries = 1024
+	overflowLabelValue        = "_other"
 )
 
 // Webhook result labels.
@@ -136,31 +141,64 @@ func DeletePoolMetrics(pool string) {
 	PoolReady.DeleteLabelValues(pool)
 }
 
+var (
+	depMu     sync.Mutex
+	depSeries = map[[2]string]struct{}{}
+)
+
+// ObserveDeprecatedMount increments WebhookDeprecatedMounts with cardinality
+// protection so huge dataset catalogs cannot cause unbounded series growth.
+func ObserveDeprecatedMount(dataset, version string) {
+	k := [2]string{dataset, version}
+	depMu.Lock()
+	if _, ok := depSeries[k]; !ok {
+		if len(depSeries) >= maxDeprecatedMetricSeries {
+			depMu.Unlock()
+			WebhookDeprecatedMounts.WithLabelValues(overflowLabelValue, overflowLabelValue).Inc()
+			return
+		}
+		depSeries[k] = struct{}{}
+	}
+	depMu.Unlock()
+	WebhookDeprecatedMounts.WithLabelValues(dataset, version).Inc()
+}
+
 type datasetEntry struct {
 	pool   string
 	counts map[string]int
 }
 
 var (
-	dsMu      sync.Mutex
-	dsEntries = map[string]datasetEntry{}
+	dsMu            sync.Mutex
+	dsEntries       = map[string]datasetEntry{}
+	poolStateTotals = map[[2]string]int{}
 )
 
 // ObserveDatasetVersions records the version-state counts for a single dataset
 // (identified by a unique key such as "ClusterDataset/foo" or "Dataset/ns/foo")
-// and refreshes the aggregated pool/state gauges.
+// and incrementally updates the aggregated pool/state gauges in O(states) time
+// without resetting existing series.
 func ObserveDatasetVersions(key, pool string, counts map[string]int) {
 	dsMu.Lock()
 	defer dsMu.Unlock()
 
+	if old, existed := dsEntries[key]; existed {
+		for state, n := range old.counts {
+			applyDeltaLocked(old.pool, state, -n)
+		}
+	}
+
 	if len(counts) == 0 {
 		delete(dsEntries, key)
-	} else {
-		cp := make(map[string]int, len(counts))
-		maps.Copy(cp, counts)
-		dsEntries[key] = datasetEntry{pool: pool, counts: cp}
+		return
 	}
-	recomputeDatasetVersionsLocked()
+
+	cp := make(map[string]int, len(counts))
+	maps.Copy(cp, counts)
+	dsEntries[key] = datasetEntry{pool: pool, counts: cp}
+	for state, n := range cp {
+		applyDeltaLocked(pool, state, n)
+	}
 }
 
 // DeleteDatasetVersions removes a deleted dataset from the aggregated counts.
@@ -168,15 +206,17 @@ func DeleteDatasetVersions(key string) {
 	ObserveDatasetVersions(key, "", nil)
 }
 
-func recomputeDatasetVersionsLocked() {
-	DatasetVersions.Reset()
-	totals := map[[2]string]int{}
-	for _, e := range dsEntries {
-		for state, n := range e.counts {
-			totals[[2]string{e.pool, state}] += n
-		}
+func applyDeltaLocked(pool, state string, delta int) {
+	if delta == 0 {
+		return
 	}
-	for k, total := range totals {
-		DatasetVersions.WithLabelValues(k[0], k[1]).Set(float64(total))
+	k := [2]string{pool, state}
+	next := poolStateTotals[k] + delta
+	if next <= 0 {
+		delete(poolStateTotals, k)
+		DatasetVersions.DeleteLabelValues(pool, state)
+		return
 	}
+	poolStateTotals[k] = next
+	DatasetVersions.WithLabelValues(pool, state).Set(float64(next))
 }

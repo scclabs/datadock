@@ -163,3 +163,18 @@ rules:
   - apiGroups: [datadock.scclabs.dev]
     resources: [datasets/status]
     verbs: [get]
+---
+# Minimal permissions for datadock-publish jobs (publish, verify, sync, unpublish).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "datadock.fullname" . }}-publisher
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [datadock.scclabs.dev]
+    resources: [clusterdatasets, datasets]
+    verbs: [get, list, create, update, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]

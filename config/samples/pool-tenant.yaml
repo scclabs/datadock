@@ -1,0 +1,15 @@
+apiVersion: datadock.scclabs.dev/v1alpha1
+kind: ClusterDatasetPool
+metadata:
+  name: tenant-nfs
+spec:
+  purpose: TenantManaged
+  displayName: "租户私有数据集池"
+  capacity: 100Ti
+  namespaceSelector:
+    matchLabels:
+      datadock.scclabs.dev/enabled: "true"
+  source:
+    nfs:
+      server: 10.0.0.10
+      path: /tenants/published

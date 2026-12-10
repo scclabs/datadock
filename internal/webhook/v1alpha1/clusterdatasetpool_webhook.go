@@ -71,13 +71,19 @@ func (v *ClusterDatasetPoolValidator) ValidateUpdate(ctx context.Context, oldObj
 
 func (v *ClusterDatasetPoolValidator) checkNoRestrictedDatasets(ctx context.Context, poolName string) error {
 	list := &datadockv1alpha1.ClusterDatasetList{}
-	if err := v.Client.List(ctx, list); err != nil {
-		return err
+	if err := v.Client.List(ctx, list, client.MatchingFields{poolRefFieldIndex: poolName}); err != nil {
+		// Fall back to unfiltered list in unit tests without field indexers.
+		if fallbackErr := v.Client.List(ctx, list); fallbackErr != nil {
+			return err
+		}
 	}
 	for i := range list.Items {
 		ds := &list.Items[i]
 		if ds.Spec.PoolRef == poolName && ds.Spec.NamespaceSelector != nil {
-			return fmt.Errorf("spec.allowWholePoolMount cannot be enabled while restricted ClusterDataset %q has spec.namespaceSelector set", ds.Name)
+			return fmt.Errorf(
+				"spec.allowWholePoolMount cannot be enabled while restricted ClusterDataset %q has spec.namespaceSelector set",
+				ds.Name,
+			)
 		}
 	}
 	return nil

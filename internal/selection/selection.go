@@ -85,6 +85,11 @@ func PoolAndNamespaceEligible(pool *datadockv1alpha1.ClusterDatasetPool, ns *cor
 	return !excluded.Has(ns.Name) && ns.DeletionTimestamp == nil
 }
 
+// NamespaceLabels returns a labels.Set view of ns.Labels.
+func NamespaceLabels(ns *corev1.Namespace) labels.Set {
+	return labels.Set(ns.Labels)
+}
+
 // MatchesNamespaceSelector checks whether ns matches an optional dataset-level
 // namespaceSelector. A nil selector matches all namespaces.
 func MatchesNamespaceSelector(sel *metav1.LabelSelector, ns *corev1.Namespace) (bool, error) {
@@ -124,19 +129,40 @@ const maxSelectorCacheEntries = 4096
 // Get returns the compiled selector for pool, compiling and caching it on miss.
 // Synthetic pools without a UID and Generation/ResourceVersion bypass the cache.
 func (c *SelectorCache) Get(pool *datadockv1alpha1.ClusterDatasetPool) (labels.Selector, error) {
-	if c == nil || pool.UID == "" || (pool.Generation <= 0 && pool.ResourceVersion == "") {
-		return PoolSelector(pool)
+	if pool.Spec.NamespaceSelector == nil {
+		return labels.Nothing(), nil
+	}
+	return c.GetBySelector(pool.UID, pool.Generation, pool.ResourceVersion, pool.Spec.NamespaceSelector)
+}
+
+// GetBySelector returns a compiled labels.Selector cached by object UID,
+// Generation, and ResourceVersion. A nil selector matches everything.
+func (c *SelectorCache) GetBySelector(
+	uid types.UID,
+	generation int64,
+	rv string,
+	sel *metav1.LabelSelector,
+) (labels.Selector, error) {
+	if sel == nil {
+		return labels.Everything(), nil
+	}
+	if c == nil || uid == "" || (generation <= 0 && rv == "") {
+		compiled, err := metav1.LabelSelectorAsSelector(sel)
+		if err != nil {
+			return nil, fmt.Errorf("invalid namespaceSelector: %w", err)
+		}
+		return compiled, nil
 	}
 	c.mu.RLock()
-	entry, ok := c.items[pool.UID]
+	entry, ok := c.items[uid]
 	c.mu.RUnlock()
-	if ok && entry.generation == pool.Generation && entry.rv == pool.ResourceVersion {
+	if ok && entry.generation == generation && entry.rv == rv {
 		return entry.compiled, nil
 	}
 
-	sel, err := PoolSelector(pool)
+	compiled, err := metav1.LabelSelectorAsSelector(sel)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid namespaceSelector: %w", err)
 	}
 
 	c.mu.Lock()
@@ -145,11 +171,11 @@ func (c *SelectorCache) Get(pool *datadockv1alpha1.ClusterDatasetPool) (labels.S
 	} else if len(c.items) >= maxSelectorCacheEntries {
 		clear(c.items)
 	}
-	c.items[pool.UID] = cachedSelector{
-		generation: pool.Generation,
-		rv:         pool.ResourceVersion,
-		compiled:   sel,
+	c.items[uid] = cachedSelector{
+		generation: generation,
+		rv:         rv,
+		compiled:   compiled,
 	}
 	c.mu.Unlock()
-	return sel, nil
+	return compiled, nil
 }

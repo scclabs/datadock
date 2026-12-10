@@ -73,13 +73,16 @@ webhooks:
         apiGroups: [""]
         apiVersions: [v1]
         resources: [pods]
-    # Only pods asking for datasets reach the webhook, so failurePolicy Fail
-    # never blocks unrelated workloads.
+    # Intercept pods requesting mounts OR attempting to forge managed annotations,
+    # so failurePolicy Fail never blocks unrelated workloads while closing bypasses.
     matchConditions:
-      - name: has-mounts-annotation
+      - name: has-datadock-annotation
         expression: >-
-          has(object.metadata.annotations) &&
-          'datadock.scclabs.dev/mounts' in object.metadata.annotations
+          has(object.metadata.annotations) && (
+            'datadock.scclabs.dev/mounts' in object.metadata.annotations ||
+            'datadock.scclabs.dev/injected' in object.metadata.annotations ||
+            'datadock.scclabs.dev/resolved' in object.metadata.annotations
+          )
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name
@@ -161,15 +164,21 @@ webhooks:
         apiVersions: [v1]
         resources: [jobs, cronjobs]
     matchConditions:
-      - name: has-template-mounts-annotation
+      - name: has-template-datadock-annotation
         expression: >-
           (has(object.spec.template) && has(object.spec.template.metadata) &&
-          has(object.spec.template.metadata.annotations) &&
-          'datadock.scclabs.dev/mounts' in object.spec.template.metadata.annotations) ||
+          has(object.spec.template.metadata.annotations) && (
+            'datadock.scclabs.dev/mounts' in object.spec.template.metadata.annotations ||
+            'datadock.scclabs.dev/injected' in object.spec.template.metadata.annotations ||
+            'datadock.scclabs.dev/resolved' in object.spec.template.metadata.annotations
+          )) ||
           (has(object.spec.jobTemplate) && has(object.spec.jobTemplate.spec.template) &&
           has(object.spec.jobTemplate.spec.template.metadata) &&
-          has(object.spec.jobTemplate.spec.template.metadata.annotations) &&
-          'datadock.scclabs.dev/mounts' in object.spec.jobTemplate.spec.template.metadata.annotations)
+          has(object.spec.jobTemplate.spec.template.metadata.annotations) && (
+            'datadock.scclabs.dev/mounts' in object.spec.jobTemplate.spec.template.metadata.annotations ||
+            'datadock.scclabs.dev/injected' in object.spec.jobTemplate.spec.template.metadata.annotations ||
+            'datadock.scclabs.dev/resolved' in object.spec.jobTemplate.spec.template.metadata.annotations
+          ))
     namespaceSelector:
       matchExpressions:
         - key: kubernetes.io/metadata.name

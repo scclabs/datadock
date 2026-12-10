@@ -56,22 +56,7 @@ func (v *DatasetValidator) ValidateUpdate(_ context.Context, oldObj, newObj *dat
 	if !newObj.DeletionTimestamp.IsZero() {
 		return nil, nil
 	}
-	for _, old := range oldObj.Spec.Versions {
-		if old.State != datadockv1alpha1.VersionStateReady && old.State != datadockv1alpha1.VersionStateDeprecated {
-			continue
-		}
-		cur, ok := newObj.FindVersion(old.Version)
-		if !ok {
-			if old.State == datadockv1alpha1.VersionStateReady {
-				return nil, fmt.Errorf("version %q is Ready and cannot be removed; set it to Deprecated first", old.Version)
-			}
-			continue
-		}
-		if cur.State == datadockv1alpha1.VersionStatePreparing {
-			return nil, fmt.Errorf("version %q is %s and cannot go back to Preparing; published versions are immutable", old.Version, old.State)
-		}
-	}
-	return nil, nil
+	return nil, validateVersionTransitions(oldObj.Spec.Versions, newObj.Spec.Versions)
 }
 
 // ValidateDelete implements admission.Validator.

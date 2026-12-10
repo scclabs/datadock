@@ -31,6 +31,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -45,6 +46,14 @@ import (
 // ManifestFileName is written inside a published version directory when
 // manifest generation is enabled.
 const ManifestFileName = ".datadock-manifest.json"
+
+// DigestMode controls how content digests are calculated during publish.
+const (
+	DigestModeFull = "full"
+	DigestModeFast = "fast"
+
+	podListPageSize = 500
+)
 
 var (
 	nameRe    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
@@ -84,6 +93,7 @@ type PublishOptions struct {
 	ComputeStats          bool
 	AllowExternalSymlinks bool
 	WriteManifest         bool
+	DigestMode            string
 	Resume                bool
 	DryRun                bool
 }
@@ -135,81 +145,120 @@ func (l Layout) Publish(name, version string) error {
 	return err
 }
 
+func (l Layout) withDatasetLock(name string, fn func() error) error {
+	lockDir := filepath.Join(l.publishedBase(), name)
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(lockDir, ".datadock.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return fmt.Errorf("open lock file %s: %w", lockPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("acquire lock %s: %w", lockPath, err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
 // PublishWithOptions validates, optionally computes stats and writes a manifest,
 // and atomically moves staging/<name>/<version> to published/<name>/<version>.
 func (l Layout) PublishWithOptions(name, version string, opts PublishOptions) (Stats, error) {
 	if err := Validate(name, version); err != nil {
 		return Stats{}, err
 	}
-	src, dst := l.staging(name, version), l.published(name, version)
+	if opts.DigestMode == "" {
+		opts.DigestMode = DigestModeFull
+	}
+	if opts.DigestMode != DigestModeFull && opts.DigestMode != DigestModeFast {
+		return Stats{}, fmt.Errorf("invalid digest mode %q: must be %s or %s", opts.DigestMode, DigestModeFull, DigestModeFast)
+	}
 
-	// Resume mode: directory was already moved in a previous attempt.
-	if opts.Resume {
-		if _, srcErr := os.Lstat(src); errors.Is(srcErr, os.ErrNotExist) {
-			if fi, dstErr := os.Lstat(dst); dstErr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
-				if opts.ComputeStats || opts.WriteManifest {
-					return inspectDir(dst, opts.AllowExternalSymlinks, opts.WriteManifest)
+	var (
+		stats Stats
+		runFn = func() error {
+			src, dst := l.staging(name, version), l.published(name, version)
+
+			// Resume mode: directory was already moved in a previous attempt.
+			if opts.Resume {
+				if _, srcErr := os.Lstat(src); errors.Is(srcErr, os.ErrNotExist) {
+					if fi, dstErr := os.Lstat(dst); dstErr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+						if opts.ComputeStats || opts.WriteManifest {
+							var err error
+							stats, err = inspectDir(dst, opts.AllowExternalSymlinks, opts.WriteManifest, opts.DigestMode)
+							return err
+						}
+						return nil
+					}
 				}
-				return Stats{}, nil
 			}
-		}
-	}
 
-	if fi, err := os.Lstat(src); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return Stats{}, fmt.Errorf("staging directory %s must be a real directory: %w", src, err)
-	}
-	if _, err := os.Lstat(dst); err == nil {
-		return Stats{}, fmt.Errorf("%s already exists; published versions are immutable", dst)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return Stats{}, err
-	}
+			if fi, err := os.Lstat(src); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("staging directory %s must be a real directory: %w", src, err)
+			}
+			if _, err := os.Lstat(dst); err == nil {
+				return fmt.Errorf("%s already exists; published versions are immutable", dst)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 
-	var stats Stats
-	if opts.ComputeStats || !opts.AllowExternalSymlinks || opts.WriteManifest {
-		var err error
-		stats, err = inspectDir(src, opts.AllowExternalSymlinks, opts.WriteManifest)
-		if err != nil {
-			return Stats{}, err
+			if opts.ComputeStats || !opts.AllowExternalSymlinks || opts.WriteManifest {
+				var err error
+				stats, err = inspectDir(src, opts.AllowExternalSymlinks, opts.WriteManifest, opts.DigestMode)
+				if err != nil {
+					return err
+				}
+			}
+			if opts.DryRun {
+				return nil
+			}
+
+			if opts.WriteManifest {
+				m := Manifest{
+					Dataset:     name,
+					Namespace:   l.Namespace,
+					Version:     version,
+					PublishedAt: time.Now().UTC(),
+					FileCount:   stats.FileCount,
+					SizeBytes:   stats.SizeBytes,
+					Size:        stats.Size,
+					Digest:      stats.Digest,
+				}
+				data, err := json.MarshalIndent(m, "", "  ")
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(src, ManifestFileName), append(data, '\n'), 0o644); err != nil {
+					return fmt.Errorf("write manifest: %w", err)
+				}
+			}
+
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			// rename(2) is atomic within one filesystem, so readers never see a
+			// half-published version.
+			return os.Rename(src, dst)
 		}
-	}
+	)
+
 	if opts.DryRun {
-		return stats, nil
+		return stats, runFn()
 	}
+	return stats, l.withDatasetLock(name, runFn)
+}
 
-	if opts.WriteManifest {
-		m := Manifest{
-			Dataset:     name,
-			Namespace:   l.Namespace,
-			Version:     version,
-			PublishedAt: time.Now().UTC(),
-			FileCount:   stats.FileCount,
-			SizeBytes:   stats.SizeBytes,
-			Size:        stats.Size,
-			Digest:      stats.Digest,
-		}
-		data, err := json.MarshalIndent(m, "", "  ")
-		if err != nil {
-			return Stats{}, err
-		}
-		if err := os.WriteFile(filepath.Join(src, ManifestFileName), append(data, '\n'), 0o644); err != nil {
-			return Stats{}, fmt.Errorf("write manifest: %w", err)
-		}
-	}
-
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return Stats{}, err
-	}
-	// rename(2) is atomic within one filesystem, so readers never see a
-	// half-published version.
-	if err := os.Rename(src, dst); err != nil {
-		return Stats{}, err
-	}
-	return stats, nil
+type fileMeta struct {
+	rel   string
+	size  int64
+	mtime int64
 }
 
 // inspectDir walks dir, rejects external symlinks if disallowed, counts files
-// and bytes, and optionally computes a deterministic SHA-256 content digest.
-func inspectDir(dir string, allowExternalSymlinks, computeDigest bool) (Stats, error) {
+// and bytes, and optionally computes a deterministic SHA-256 digest.
+func inspectDir(dir string, allowExternalSymlinks, computeDigest bool, digestMode string) (Stats, error) {
 	absRoot, err := filepath.Abs(dir)
 	if err != nil {
 		return Stats{}, err
@@ -220,7 +269,7 @@ func inspectDir(dir string, allowExternalSymlinks, computeDigest bool) (Stats, e
 	}
 
 	var (
-		files  []string
+		files  []fileMeta
 		stats  Stats
 		hasher = sha256.New()
 	)
@@ -267,7 +316,11 @@ func inspectDir(dir string, allowExternalSymlinks, computeDigest bool) (Stats, e
 			if err != nil {
 				return err
 			}
-			files = append(files, filepath.ToSlash(rel))
+			files = append(files, fileMeta{
+				rel:   filepath.ToSlash(rel),
+				size:  info.Size(),
+				mtime: info.ModTime().UnixNano(),
+			})
 		}
 		return nil
 	})
@@ -277,12 +330,18 @@ func inspectDir(dir string, allowExternalSymlinks, computeDigest bool) (Stats, e
 	stats.Size = FormatIEC(stats.SizeBytes)
 
 	if computeDigest {
-		slices.Sort(files)
-		for _, rel := range files {
-			if _, err := fmt.Fprintf(hasher, "%s\x00", rel); err != nil {
+		slices.SortFunc(files, func(a, b fileMeta) int { return strings.Compare(a.rel, b.rel) })
+		for _, fm := range files {
+			if digestMode == DigestModeFast {
+				if _, err := fmt.Fprintf(hasher, "%s\x00%d\x00%d\n", fm.rel, fm.size, fm.mtime); err != nil {
+					return Stats{}, err
+				}
+				continue
+			}
+			if _, err := fmt.Fprintf(hasher, "%s\x00", fm.rel); err != nil {
 				return Stats{}, err
 			}
-			f, err := os.Open(filepath.Join(absRoot, filepath.FromSlash(rel)))
+			f, err := os.Open(filepath.Join(absRoot, filepath.FromSlash(fm.rel)))
 			if err != nil {
 				return Stats{}, err
 			}
@@ -298,7 +357,11 @@ func inspectDir(dir string, allowExternalSymlinks, computeDigest bool) (Stats, e
 				return Stats{}, err
 			}
 		}
-		stats.Digest = "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+		prefix := "sha256:"
+		if digestMode == DigestModeFast {
+			prefix = "sha256-meta:"
+		}
+		stats.Digest = prefix + hex.EncodeToString(hasher.Sum(nil))
 	}
 	return stats, nil
 }
@@ -326,18 +389,20 @@ func (l Layout) SetCurrent(name, version string) error {
 	if fi, err := os.Lstat(l.published(name, version)); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("version %s/%s is not published: %w", name, version, err)
 	}
-	dir := filepath.Join(l.publishedBase(), name)
-	tmp := filepath.Join(dir, fmt.Sprintf(".current.tmp.%d", os.Getpid()))
-	_ = os.Remove(tmp)
-	// Relative target so the link resolves inside any mount of the pool.
-	if err := os.Symlink(version, tmp); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, filepath.Join(dir, datadockv1alpha1.ReservedVersionCurrent)); err != nil {
+	return l.withDatasetLock(name, func() error {
+		dir := filepath.Join(l.publishedBase(), name)
+		tmp := filepath.Join(dir, fmt.Sprintf(".current.tmp.%d", os.Getpid()))
 		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+		// Relative target so the link resolves inside any mount of the pool.
+		if err := os.Symlink(version, tmp); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, datadockv1alpha1.ReservedVersionCurrent)); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		return nil
+	})
 }
 
 // RemovePublished deletes published/<name>/<version> from disk.
@@ -345,18 +410,20 @@ func (l Layout) RemovePublished(name, version string) error {
 	if err := Validate(name, version); err != nil {
 		return err
 	}
-	dst := l.published(name, version)
-	fi, err := os.Lstat(dst)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+	return l.withDatasetLock(name, func() error {
+		dst := l.published(name, version)
+		fi, err := os.Lstat(dst)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
-		return err
-	}
-	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%s is not a real directory", dst)
-	}
-	return os.RemoveAll(dst)
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is not a real directory", dst)
+		}
+		return os.RemoveAll(dst)
+	})
 }
 
 // ScanPublished returns a map of dataset -> sorted version names found under published/.
@@ -418,6 +485,20 @@ type VerifyIssue struct {
 
 // VerifyDataset compares one dataset's CR versions and defaultVersion against disk.
 func (l Layout) VerifyDataset(name, defaultVersion string, versions []datadockv1alpha1.DatasetVersion) ([]VerifyIssue, error) {
+	scanned, err := l.ScanPublished()
+	if err != nil {
+		return nil, err
+	}
+	return l.VerifyDatasetWithScanned(name, defaultVersion, versions, scanned[name])
+}
+
+// VerifyDatasetWithScanned compares one dataset against a pre-scanned list of
+// on-disk versions, avoiding O(D^2) directory scans during bulk verification.
+func (l Layout) VerifyDatasetWithScanned(
+	name, defaultVersion string,
+	versions []datadockv1alpha1.DatasetVersion,
+	diskVersions []string,
+) ([]VerifyIssue, error) {
 	var issues []VerifyIssue
 	crVersions := make(map[string]datadockv1alpha1.DatasetVersion, len(versions))
 	for _, v := range versions {
@@ -433,11 +514,7 @@ func (l Layout) VerifyDataset(name, defaultVersion string, versions []datadockv1
 		}
 	}
 
-	scanned, err := l.ScanPublished()
-	if err != nil {
-		return nil, err
-	}
-	for _, diskVer := range scanned[name] {
+	for _, diskVer := range diskVersions {
 		v, ok := crVersions[diskVer]
 		if !ok {
 			issues = append(issues, VerifyIssue{
@@ -568,36 +645,49 @@ func RemoveVersion(versions *[]datadockv1alpha1.DatasetVersion, defaultVersion, 
 	return fmt.Errorf("%s has no version %q", label, version)
 }
 
-// FindActivePodsUsing lists non-terminal pods currently mounting dataset/version.
+// FindActivePodsUsing lists non-terminal pods currently mounting dataset/version
+// using paginated list calls to keep memory bounded on huge clusters.
 func FindActivePodsUsing(ctx context.Context, c client.Reader, kind datadockv1alpha1.MountKind, namespace, dataset, version string) ([]string, error) {
-	pods := &corev1.PodList{}
-	var opts []client.ListOption
-	if namespace != "" {
-		opts = append(opts, client.InNamespace(namespace))
-	}
-	if err := c.List(ctx, pods, opts...); err != nil {
-		return nil, err
-	}
-	var using []string
-	for i := range pods.Items {
-		p := &pods.Items[i]
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
-			continue
+	var (
+		using         []string
+		continueToken string
+	)
+	for {
+		pods := &corev1.PodList{}
+		opts := []client.ListOption{client.Limit(podListPageSize)}
+		if namespace != "" {
+			opts = append(opts, client.InNamespace(namespace))
 		}
-		raw := p.Annotations[datadockv1alpha1.AnnotationResolved]
-		if raw == "" {
-			continue
+		if continueToken != "" {
+			opts = append(opts, client.Continue(continueToken))
 		}
-		var resolved []datadockv1alpha1.ResolvedMount
-		if err := json.Unmarshal([]byte(raw), &resolved); err != nil {
-			continue
+		if err := c.List(ctx, pods, opts...); err != nil {
+			return nil, err
 		}
-		for _, r := range resolved {
-			if r.Kind == string(kind) && r.Name == dataset && (version == "" || r.Version == version) {
-				using = append(using, p.Namespace+"/"+p.Name)
-				break
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			raw := p.Annotations[datadockv1alpha1.AnnotationResolved]
+			if raw == "" {
+				continue
+			}
+			var resolved []datadockv1alpha1.ResolvedMount
+			if err := json.Unmarshal([]byte(raw), &resolved); err != nil {
+				continue
+			}
+			for _, r := range resolved {
+				if r.Kind == string(kind) && r.Name == dataset && (version == "" || r.Version == version) {
+					using = append(using, p.Namespace+"/"+p.Name)
+					break
+				}
 			}
 		}
+		if pods.Continue == "" {
+			break
+		}
+		continueToken = pods.Continue
 	}
 	slices.Sort(using)
 	return using, nil

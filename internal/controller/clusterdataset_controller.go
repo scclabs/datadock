@@ -18,13 +18,11 @@ package controller
 
 import (
 	"context"
-	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -66,50 +64,15 @@ func (r *ClusterDatasetReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	oldStatus := *ds.Status.DeepCopy()
 
-	var ready int32
-	stateCounts := make(map[string]int, 3)
-	for _, v := range ds.Spec.Versions {
-		state := string(v.State)
-		if state == "" {
-			state = string(datadockv1alpha1.VersionStatePreparing)
-		}
-		stateCounts[state]++
-		if v.Mountable() {
-			ready++
-		}
-	}
-	metrics.ObserveDatasetVersions(metricKey, ds.Spec.PoolRef, stateCounts)
+	ready := summarizeDatasetVersions(metricKey, ds.Spec.PoolRef, ds.Spec.Versions)
 	ds.Status.ReadyVersions = ready
 	ds.Status.ObservedGeneration = ds.Generation
 
-	poolCond := metav1.Condition{Type: datadockv1alpha1.DatasetConditionPoolResolved, ObservedGeneration: ds.Generation}
-	pool := &datadockv1alpha1.ClusterDatasetPool{}
-	err := r.Get(ctx, types.NamespacedName{Name: ds.Spec.PoolRef}, pool)
-	switch {
-	case apierrors.IsNotFound(err):
-		poolCond.Status, poolCond.Reason = metav1.ConditionFalse, "PoolNotFound"
-		poolCond.Message = fmt.Sprintf("ClusterDatasetPool %q not found", ds.Spec.PoolRef)
-	case err != nil:
+	poolCond, readyCond, err := evaluateDatasetConditions(
+		ctx, r.Client, ds.Spec.PoolRef, datadockv1alpha1.PoolPurposePublic, "PoolNotPublic", ds.Generation, ready,
+	)
+	if err != nil {
 		return ctrl.Result{}, err
-	case pool.EffectivePurpose() != datadockv1alpha1.PoolPurposePublic:
-		poolCond.Status, poolCond.Reason = metav1.ConditionFalse, "PoolNotPublic"
-		poolCond.Message = fmt.Sprintf("ClusterDatasetPool %q has purpose %s", pool.Name, pool.EffectivePurpose())
-	case !pool.DeletionTimestamp.IsZero():
-		poolCond.Status, poolCond.Reason = metav1.ConditionFalse, "PoolDeleting"
-		poolCond.Message = fmt.Sprintf("ClusterDatasetPool %q is being deleted", pool.Name)
-	default:
-		poolCond.Status, poolCond.Reason, poolCond.Message = metav1.ConditionTrue, "Resolved", ""
-	}
-
-	readyCond := metav1.Condition{Type: datadockv1alpha1.DatasetConditionReady, ObservedGeneration: ds.Generation}
-	switch {
-	case poolCond.Status != metav1.ConditionTrue:
-		readyCond.Status, readyCond.Reason, readyCond.Message = metav1.ConditionFalse, poolCond.Reason, poolCond.Message
-	case ready == 0:
-		readyCond.Status, readyCond.Reason, readyCond.Message = metav1.ConditionFalse, "NoReadyVersion", "no version is Ready or Deprecated"
-	default:
-		readyCond.Status, readyCond.Reason = metav1.ConditionTrue, "Ready"
-		readyCond.Message = fmt.Sprintf("%d mountable version(s)", ready)
 	}
 	meta.SetStatusCondition(&ds.Status.Conditions, poolCond)
 	meta.SetStatusCondition(&ds.Status.Conditions, readyCond)
