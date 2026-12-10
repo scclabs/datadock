@@ -62,4 +62,29 @@ func TestDatasetVersionsAggregation(t *testing.T) {
 		t.Fatalf("Ready after delete = %v, want 1", got)
 	}
 	DeleteDatasetVersions("ClusterDataset/b")
+	if got := testutil.ToFloat64(DatasetVersions.WithLabelValues("pool-a", "Ready")); got != 0 {
+		t.Fatalf("Ready after all deleted = %v, want 0", got)
+	}
+}
+
+func TestObserveDeprecatedMount(t *testing.T) {
+	before := testutil.ToFloat64(WebhookDeprecatedMounts.WithLabelValues("ds-old", "v1"))
+	ObserveDeprecatedMount("ds-old", "v1")
+	after := testutil.ToFloat64(WebhookDeprecatedMounts.WithLabelValues("ds-old", "v1"))
+	if after != before+1 {
+		t.Fatalf("deprecated mount counter = %v, want %v", after, before+1)
+	}
+}
+
+func BenchmarkObserveDatasetVersions(b *testing.B) {
+	for i := range 1000 {
+		key := "ClusterDataset/bench-" + string(rune('a'+i%26)) + "-" + string(rune('0'+i%10))
+		ObserveDatasetVersions(key, "bench-pool", map[string]int{"Ready": 2, "Preparing": 1})
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		ObserveDatasetVersions("ClusterDataset/hot", "bench-pool", map[string]int{"Ready": 3, "Deprecated": 1})
+	}
+	b.StopTimer()
+	DeleteDatasetVersions("ClusterDataset/hot")
 }

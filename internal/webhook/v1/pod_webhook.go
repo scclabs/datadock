@@ -239,58 +239,25 @@ func (m *PodMutator) resolveClusterDataset(ctx context.Context, ns *corev1.Names
 		}
 		return entry{}, "", err
 	}
-	version := r.Version
-	if version == "" {
-		version = ds.Spec.DefaultVersion
-	}
-	if version == "" {
-		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "ClusterDataset %q has no defaultVersion; set version explicitly", r.Name)
-	}
-	v, ok := ds.FindVersion(version)
-	if !ok {
-		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "ClusterDataset %q has no version %q", r.Name, version)
-	}
-	if !v.Mountable() {
-		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "ClusterDataset %q version %q is %s and cannot be mounted yet", r.Name, version, v.State)
-	}
 	pool, err := m.usablePool(ctx, ns, ds.Spec.PoolRef, datadockv1alpha1.PoolPurposePublic)
 	if err != nil {
 		return entry{}, "", err
 	}
 	if ds.Spec.NamespaceSelector != nil {
-		allowed, err := selection.MatchesNamespaceSelector(ds.Spec.NamespaceSelector, ns)
+		sel, err := m.selectors.GetBySelector(ds.UID, ds.Generation, ds.ResourceVersion, ds.Spec.NamespaceSelector)
 		if err != nil {
 			return entry{}, "", denyWithReason(metrics.ReasonDatasetAccessDenied, "ClusterDataset %q: %v", ds.Name, err)
 		}
-		if !allowed {
-			return entry{}, "", denyWithReason(metrics.ReasonDatasetAccessDenied, "ClusterDataset %q is not accessible in namespace %q", ds.Name, ns.Name)
+		if !sel.Matches(selection.NamespaceLabels(ns)) {
+			return entry{}, "", denyWithReason(metrics.ReasonDatasetAccessDenied,
+				"ClusterDataset %q is not accessible in namespace %q", ds.Name, ns.Name)
 		}
 	}
-	warn := ""
-	if v.State == datadockv1alpha1.VersionStateDeprecated {
-		warn = fmt.Sprintf("ClusterDataset %q version %q is deprecated", r.Name, version)
-		metrics.WebhookDeprecatedMounts.WithLabelValues(r.Name, version).Inc()
-	}
-	subPath := ds.SubPath(version)
-	if r.SubPath != "" {
-		subPath = subPath + "/" + r.SubPath
-	}
-	env := naming.DatasetEnv(ds.Name)
-	if r.DisableEnv {
-		env = ""
-	} else if r.EnvName != "" {
-		env = r.EnvName
-	}
-	return entry{
-		resolved: datadockv1alpha1.ResolvedMount{
-			Kind: string(datadockv1alpha1.MountKindClusterDataset), Name: ds.Name, Version: version,
-			Pool: pool.Name, SubPath: subPath, MountPath: r.MountPath,
-		},
-		env:        env,
-		dataset:    ds.Name,
-		datasetKey: string(datadockv1alpha1.MountKindClusterDataset) + "/" + ds.Name + "/" + r.SubPath,
-		containers: r.ContainerNames,
-	}, warn, nil
+	return buildDatasetEntry(
+		datadockv1alpha1.MountKindClusterDataset,
+		fmt.Sprintf("ClusterDataset %q", ds.Name),
+		ds.Name, ds.Name, ds.Spec.DefaultVersion, ds.Spec.Versions, pool.Name, r,
+	)
 }
 
 func (m *PodMutator) resolveTenantDataset(ctx context.Context, ns *corev1.Namespace, r datadockv1alpha1.MountRequest) (entry, string, error) {
@@ -301,34 +268,57 @@ func (m *PodMutator) resolveTenantDataset(ctx context.Context, ns *corev1.Namesp
 		}
 		return entry{}, "", err
 	}
-	version := r.Version
-	if version == "" {
-		version = ds.Spec.DefaultVersion
-	}
-	if version == "" {
-		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "Dataset %s/%s has no defaultVersion; set version explicitly", ns.Name, r.Name)
-	}
-	v, ok := ds.FindVersion(version)
-	if !ok {
-		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "Dataset %s/%s has no version %q", ns.Name, r.Name, version)
-	}
-	if !v.Mountable() {
-		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "Dataset %s/%s version %q is %s and cannot be mounted yet", ns.Name, r.Name, version, v.State)
-	}
 	pool, err := m.usablePool(ctx, ns, ds.Spec.PoolRef, datadockv1alpha1.PoolPurposeTenantManaged)
 	if err != nil {
 		return entry{}, "", err
 	}
+	return buildDatasetEntry(
+		datadockv1alpha1.MountKindDataset,
+		fmt.Sprintf("Dataset %s/%s", ns.Name, ds.Name),
+		ds.Name, ns.Name+"/"+ds.Name, ds.Spec.DefaultVersion, ds.Spec.Versions, pool.Name, r,
+	)
+}
+
+func buildDatasetEntry(
+	kind datadockv1alpha1.MountKind,
+	displayLabel, name, metricName, defaultVersion string,
+	versions []datadockv1alpha1.DatasetVersion,
+	poolName string,
+	r datadockv1alpha1.MountRequest,
+) (entry, string, error) {
+	version := r.Version
+	if version == "" {
+		version = defaultVersion
+	}
+	if version == "" {
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "%s has no defaultVersion; set version explicitly", displayLabel)
+	}
+	var (
+		v     datadockv1alpha1.DatasetVersion
+		found bool
+	)
+	for _, cand := range versions {
+		if cand.Version == version {
+			v, found = cand, true
+			break
+		}
+	}
+	if !found {
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "%s has no version %q", displayLabel, version)
+	}
+	if !v.Mountable() {
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "%s version %q is %s and cannot be mounted yet", displayLabel, version, v.State)
+	}
 	warn := ""
 	if v.State == datadockv1alpha1.VersionStateDeprecated {
-		warn = fmt.Sprintf("Dataset %s/%s version %q is deprecated", ns.Name, r.Name, version)
-		metrics.WebhookDeprecatedMounts.WithLabelValues(ns.Name+"/"+r.Name, version).Inc()
+		warn = fmt.Sprintf("%s version %q is deprecated", displayLabel, version)
+		metrics.ObserveDeprecatedMount(metricName, version)
 	}
-	subPath := ds.SubPath(version)
+	subPath := name + "/" + version
 	if r.SubPath != "" {
 		subPath = subPath + "/" + r.SubPath
 	}
-	env := naming.DatasetEnv(ds.Name)
+	env := naming.DatasetEnv(name)
 	if r.DisableEnv {
 		env = ""
 	} else if r.EnvName != "" {
@@ -336,12 +326,12 @@ func (m *PodMutator) resolveTenantDataset(ctx context.Context, ns *corev1.Namesp
 	}
 	return entry{
 		resolved: datadockv1alpha1.ResolvedMount{
-			Kind: string(datadockv1alpha1.MountKindDataset), Name: ds.Name, Version: version,
-			Pool: pool.Name, SubPath: subPath, MountPath: r.MountPath,
+			Kind: string(kind), Name: name, Version: version,
+			Pool: poolName, SubPath: subPath, MountPath: r.MountPath,
 		},
 		env:        env,
-		dataset:    ds.Name,
-		datasetKey: string(datadockv1alpha1.MountKindDataset) + "/" + ds.Name + "/" + r.SubPath,
+		dataset:    name,
+		datasetKey: string(kind) + "/" + name + "/" + r.SubPath,
 		containers: r.ContainerNames,
 	}, warn, nil
 }
@@ -362,7 +352,7 @@ func (m *PodMutator) resolveAllPools(ctx context.Context, ns *corev1.Namespace, 
 		if err != nil || !ok {
 			continue
 		}
-		mp := r.MountPath + "/" + p.Name
+		mp := path.Join(r.MountPath, p.Name)
 		env := naming.PoolEnv(p.Name)
 		if r.DisableEnv {
 			env = ""

@@ -1,0 +1,30 @@
+apiVersion: datadock.scclabs.dev/v1alpha1
+kind: ClusterDatasetPool
+metadata:
+  name: restricted-public
+spec:
+  displayName: "受限授权数据集池"
+  capacity: 100Ti
+  allowWholePoolMount: false
+  namespaceSelector:
+    matchLabels:
+      datadock.scclabs.dev/enabled: "true"
+  source:
+    nfs:
+      server: 10.0.0.10
+      path: /restricted/published
+---
+apiVersion: datadock.scclabs.dev/v1alpha1
+kind: ClusterDataset
+metadata:
+  name: licensed-benchmark
+spec:
+  displayName: Licensed Benchmark
+  category: Benchmark
+  poolRef: restricted-public
+  namespaceSelector:
+    matchLabels:
+      datadock.scclabs.dev/tier: gold
+  versions:
+    - version: v1
+      state: Preparing

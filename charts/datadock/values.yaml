@@ -46,9 +46,13 @@ systemExcludedNamespaces:
   - kube-node-lease
 
 admissionPolicy:
-  # Deploys a ValidatingAdmissionPolicy that protects managed PVs/PVCs and
-  # reserves the datadock-pool-* PVC names (Kubernetes >= 1.30).
+  # Deploys ValidatingAdmissionPolicies that protect managed PVs/PVCs, reserve
+  # datadock-pool-* PVC names, and enforce read-only webhook-mediated pod mounts (Kubernetes >= 1.30).
   enabled: true
+  # Requires non-exempt Pods referencing datadock-pool-* PVCs to be injected by
+  # the datadock webhook, preventing direct PVC mounts from bypassing
+  # allowWholePoolMount=false or dataset namespaceSelector policies.
+  requireWebhookInjection: true
   # Groups that may still update or delete managed volumes, e.g. for repair.
   # The controller and kube-system service accounts are always allowed.
   exemptGroups:
@@ -69,6 +73,8 @@ metrics:
     interval: 30s
     additionalLabels: {}
     insecureSkipVerify: true
+    caFile: ""
+    serverName: ""
   prometheusRule:
     enabled: false
     additionalLabels: {}

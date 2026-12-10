@@ -69,6 +69,7 @@ type WorkloadValidator struct {
 	Decoder  admission.Decoder
 	Excluded selection.Excluded
 	Mode     WorkloadValidationMode
+	mutator  PodMutator
 }
 
 // Handle implements admission.Handler.
@@ -85,17 +86,26 @@ func (v *WorkloadValidator) Handle(ctx context.Context, req admission.Request) a
 	if tmpl == nil {
 		return admission.Allowed("")
 	}
+	if _, forged := tmpl.Annotations[datadockv1alpha1.AnnotationInjected]; forged {
+		return v.rejectOrWarn(nil, fmt.Errorf("%s is managed by datadock and must not be set on pod template",
+			datadockv1alpha1.AnnotationInjected))
+	}
+	if _, forged := tmpl.Annotations[datadockv1alpha1.AnnotationResolved]; forged {
+		return v.rejectOrWarn(nil, fmt.Errorf("%s is managed by datadock and must not be set on pod template",
+			datadockv1alpha1.AnnotationResolved))
+	}
 	raw, ok := tmpl.Annotations[datadockv1alpha1.AnnotationMounts]
 	if !ok {
 		return admission.Allowed("")
 	}
-
-	// Reuse PodMutator's exact resolution and injection checks on a synthetic Pod.
-	mutator := &PodMutator{
-		Client:   v.Client,
-		Excluded: v.Excluded,
+	if req.Namespace == "" {
+		return v.rejectOrWarn(nil, fmt.Errorf("workload namespace is required"))
 	}
-	entries, warnings, err := mutator.resolve(ctx, req.Namespace, raw)
+
+	// Reuse a shared PodMutator instance so SelectorCache stays warm across requests.
+	v.mutator.Client = v.Client
+	v.mutator.Excluded = v.Excluded
+	entries, warnings, err := v.mutator.resolve(ctx, req.Namespace, raw)
 	if err == nil {
 		synth := &corev1.Pod{
 			ObjectMeta: tmpl.ObjectMeta,
@@ -104,15 +114,19 @@ func (v *WorkloadValidator) Handle(ctx context.Context, req admission.Request) a
 		err = inject(synth, entries)
 	}
 	if err != nil {
-		if v.Mode == WorkloadValidationEnforce {
-			return admission.Denied(fmt.Sprintf("datadock mount template validation failed: %v", err))
-		}
-		resp := admission.Allowed("")
-		resp.Warnings = append(warnings, fmt.Sprintf("datadock mount template warning: %v", err))
-		return resp
+		return v.rejectOrWarn(warnings, err)
 	}
 	resp := admission.Allowed("")
 	resp.Warnings = warnings
+	return resp
+}
+
+func (v *WorkloadValidator) rejectOrWarn(warnings []string, err error) admission.Response {
+	if v.Mode == WorkloadValidationEnforce {
+		return admission.Denied(fmt.Sprintf("datadock mount template validation failed: %v", err))
+	}
+	resp := admission.Allowed("")
+	resp.Warnings = append(warnings, fmt.Sprintf("datadock mount template warning: %v", err))
 	return resp
 }
 

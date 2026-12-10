@@ -25,6 +25,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
 )
 
 func heavyNamespace(i int) *corev1.Namespace {
@@ -137,6 +139,34 @@ func TestCacheTransforms(t *testing.T) {
 	strippedPVC, _ := json.Marshal(pvc)
 	if len(strippedPVC) >= len(rawPVC)/3 {
 		t.Fatalf("expected >3x serialized size reduction for PVC, raw=%d stripped=%d", len(rawPVC), len(strippedPVC))
+	}
+
+	ds := &datadockv1alpha1.ClusterDataset{
+		ObjectMeta: metav1.ObjectMeta{Name: "fineweb"},
+		Spec: datadockv1alpha1.ClusterDatasetSpec{
+			DisplayName:    "FineWeb-Edu",
+			Description:    strings.Repeat("large description payload ", 120),
+			Category:       "LLM-Pretrain",
+			Tags:           []string{"llm", "web", "en"},
+			PoolRef:        "pub",
+			DefaultVersion: "v1",
+			Versions: []datadockv1alpha1.DatasetVersion{{
+				Version:   "v1",
+				State:     datadockv1alpha1.VersionStateReady,
+				Size:      "10TiB",
+				FileCount: 100000,
+				Digest:    "sha256:" + strings.Repeat("a", 64),
+			}},
+		},
+	}
+	rawDS, _ := json.Marshal(ds)
+	dsObj, err := transformClusterDataset(ds.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	strippedDS, _ := json.Marshal(dsObj)
+	if len(strippedDS) >= len(rawDS)/5 {
+		t.Fatalf("expected >5x serialized size reduction for ClusterDataset, raw=%d stripped=%d", len(rawDS), len(strippedDS))
 	}
 }
 

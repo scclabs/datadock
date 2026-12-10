@@ -1,0 +1,13 @@
+apiVersion: datadock.scclabs.dev/v1alpha1
+kind: Dataset
+metadata:
+  name: team-corpus
+  namespace: team-alpha
+spec:
+  displayName: Team Alpha Private Corpus
+  category: SFT
+  poolRef: tenant-nfs
+  defaultVersion: v1
+  versions:
+    - version: v1
+      state: Preparing

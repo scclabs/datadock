@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: train-subpath-and-tenant
+  namespace: team-alpha
+  annotations:
+    datadock.scclabs.dev/mounts: |
+      [
+        {"name": "fineweb-edu", "version": "v1", "subPath": "train/en", "mountPath": "/data/train", "envName": "TRAIN_DIR"},
+        {"name": "fineweb-edu", "version": "v1", "subPath": "val/en", "mountPath": "/data/val", "disableEnv": true},
+        {"kind": "Dataset", "name": "team-corpus", "version": "v1", "mountPath": "/data/private"}
+      ]
+spec:
+  containers:
+    - name: trainer
+      image: busybox:1.36
+      command: ["sh", "-c", "ls -la /data/train /data/val /data/private && env | grep DIR"]

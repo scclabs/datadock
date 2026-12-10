@@ -38,5 +38,11 @@ spec:
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
         insecureSkipVerify: {{ .Values.metrics.serviceMonitor.insecureSkipVerify }}
+        {{- with .Values.metrics.serviceMonitor.caFile }}
+        caFile: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.metrics.serviceMonitor.serverName }}
+        serverName: {{ . | quote }}
+        {{- end }}
 {{- end }}
 {{- end }}

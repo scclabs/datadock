@@ -69,7 +69,7 @@ type cliOpts struct {
 	register, setDefault, skipAPI            bool
 	computeStats, allowExtSym, writeManifest bool
 	resume, dryRun, force                    bool
-	output                                   string
+	output, digestMode                       string
 }
 
 type actionResult struct {
@@ -117,6 +117,7 @@ func run(cmd string, args []string) error {
 	fs.BoolVar(&o.dryRun, "dry-run", false, "validate and report without modifying state")
 	fs.BoolVar(&o.force, "force", false, "skip active pod check during unpublish")
 	fs.StringVar(&o.output, "output", outputText, "output format: text or json")
+	fs.StringVar(&o.digestMode, "digest-mode", publish.DigestModeFull, "digest mode: full or fast")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -190,6 +191,7 @@ func runPublish(ctx context.Context, c client.Client, layout publish.Layout, o c
 		ComputeStats:          o.computeStats,
 		AllowExternalSymlinks: o.allowExtSym,
 		WriteManifest:         o.writeManifest,
+		DigestMode:            o.digestMode,
 		Resume:                o.resume,
 		DryRun:                o.dryRun,
 	})
@@ -299,6 +301,9 @@ func runUnpublish(ctx context.Context, c client.Client, layout publish.Layout, o
 	if err := publish.Validate(o.name, o.version); err != nil {
 		return err
 	}
+	if c == nil && !o.force {
+		return fmt.Errorf("unpublish with --skip-api requires --force to prevent deleting Ready versions")
+	}
 	kind := datadockv1alpha1.MountKindClusterDataset
 	if o.namespace != "" {
 		kind = datadockv1alpha1.MountKindDataset
@@ -340,6 +345,10 @@ func runVerify(ctx context.Context, c client.Client, layout publish.Layout, o cl
 	if c == nil {
 		return fmt.Errorf("verify requires Kubernetes API access (omit --skip-api)")
 	}
+	scanned, err := layout.ScanPublished()
+	if err != nil {
+		return err
+	}
 	var issues []publish.VerifyIssue
 	if o.namespace != "" {
 		list := &datadockv1alpha1.DatasetList{}
@@ -351,7 +360,7 @@ func runVerify(ctx context.Context, c client.Client, layout publish.Layout, o cl
 			if (o.name != "" && d.Name != o.name) || (o.poolName != "" && d.Spec.PoolRef != o.poolName) {
 				continue
 			}
-			dsIssues, err := layout.VerifyDataset(d.Name, d.Spec.DefaultVersion, d.Spec.Versions)
+			dsIssues, err := layout.VerifyDatasetWithScanned(d.Name, d.Spec.DefaultVersion, d.Spec.Versions, scanned[d.Name])
 			if err != nil {
 				return err
 			}
@@ -367,7 +376,7 @@ func runVerify(ctx context.Context, c client.Client, layout publish.Layout, o cl
 			if (o.name != "" && d.Name != o.name) || (o.poolName != "" && d.Spec.PoolRef != o.poolName) {
 				continue
 			}
-			dsIssues, err := layout.VerifyDataset(d.Name, d.Spec.DefaultVersion, d.Spec.Versions)
+			dsIssues, err := layout.VerifyDatasetWithScanned(d.Name, d.Spec.DefaultVersion, d.Spec.Versions, scanned[d.Name])
 			if err != nil {
 				return err
 			}
