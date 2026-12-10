@@ -1,6 +1,6 @@
 # datadock
 
-`datadock`（`v0.2.0`）将共享只读存储上的**公共与租户数据集**无侵入地挂载进多租户 Kubernetes 集群中的任意 Pod（要求 Kubernetes ≥ 1.30）。
+`datadock` 将共享只读存储上的**公共与租户数据集**无侵入地挂载进多租户 Kubernetes 集群中的任意 Pod（要求 Kubernetes ≥ 1.30）。
 
 ## 核心能力与 CRD
 
@@ -16,7 +16,7 @@
 
 ```sh
 helm install datadock oci://ghcr.io/scclabs/charts/datadock \
-  --version 0.2.0 --namespace datadock-system --create-namespace
+  --namespace datadock-system --create-namespace
 ```
 
 ### 2. 创建 Pool / Dataset 并挂载到 Pod
