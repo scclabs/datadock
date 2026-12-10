@@ -44,7 +44,8 @@ const DefaultVolumeHandleTemplate = "datadock-{pool}-{namespace}"
 // ClusterDatasetPoolSpec defines a shared read-only storage root that is
 // projected into tenant namespaces as one shadow PV/PVC pair per namespace.
 type ClusterDatasetPoolSpec struct {
-	// purpose of the pool. Only Public is accepted in v1alpha1.
+	// purpose of the pool. Public pools serve ClusterDatasets; TenantManaged
+	// pools serve namespace-scoped Datasets with per-namespace isolation.
 	// +kubebuilder:default=Public
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="purpose is immutable"
 	// +optional
@@ -54,6 +55,17 @@ type ClusterDatasetPoolSpec struct {
 	// +kubebuilder:validation:MaxLength=256
 	// +optional
 	DisplayName string `json:"displayName,omitempty"`
+
+	// paused stops the controller from projecting or cleaning up shadow volumes
+	// for this pool.
+	// +optional
+	Paused bool `json:"paused,omitempty"`
+
+	// allowWholePoolMount controls whether pods may mount the entire pool root
+	// (either by pool name or "*"). Defaults to true for Public pools; always
+	// false for TenantManaged pools.
+	// +optional
+	AllowWholePoolMount *bool `json:"allowWholePoolMount,omitempty"`
 
 	// namespaceSelector selects the namespaces the pool is projected into.
 	// An empty selector ({}) selects every namespace; the controller's
@@ -86,11 +98,33 @@ type ClusterDatasetPoolSpec struct {
 	// +optional
 	DisableROMountOption bool `json:"disableROMountOption,omitempty"`
 
+	// nodeAffinity constrains which nodes can mount shadow PVs from this pool.
+	// Immutable because PersistentVolume.spec.nodeAffinity cannot change.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="nodeAffinity is immutable"
+	// +optional
+	NodeAffinity *corev1.VolumeNodeAffinity `json:"nodeAffinity,omitempty"`
+
+	// volumeMetadata adds extra labels and annotations to projected shadow PVs
+	// and PVCs. Reserved datadock.scclabs.dev/* keys are rejected.
+	// +optional
+	VolumeMetadata *VolumeMetadata `json:"volumeMetadata,omitempty"`
+
 	// source is the storage backend. It is immutable because the source of a
 	// PersistentVolume cannot change; create a new pool to migrate.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="source is immutable"
 	// +required
 	Source PoolVolumeSource `json:"source"`
+}
+
+// VolumeMetadata holds extra labels and annotations propagated to shadow PVs and PVCs.
+type VolumeMetadata struct {
+	// labels added to shadow PVs and PVCs.
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
+
+	// annotations added to shadow PVs and PVCs.
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 // PoolVolumeSource holds exactly one backend.
@@ -157,6 +191,7 @@ type NFSPoolSource struct {
 const (
 	PoolConditionReady           = "Ready"
 	PoolConditionDegraded        = "Degraded"
+	PoolConditionPaused          = "Paused"
 	PoolConditionDeletionBlocked = "DeletionBlocked"
 )
 
@@ -220,6 +255,18 @@ func (p *ClusterDatasetPool) EffectiveStorageClassName() string {
 		return DefaultStorageClassName
 	}
 	return *p.Spec.StorageClassName
+}
+
+// EffectiveAllowWholePoolMount reports whether whole-pool mounts are allowed.
+// TenantManaged pools never allow whole-pool mounts; Public pools default to true.
+func (p *ClusterDatasetPool) EffectiveAllowWholePoolMount() bool {
+	if p.EffectivePurpose() != PoolPurposePublic {
+		return false
+	}
+	if p.Spec.AllowWholePoolMount == nil {
+		return true
+	}
+	return *p.Spec.AllowWholePoolMount
 }
 
 // +kubebuilder:object:root=true

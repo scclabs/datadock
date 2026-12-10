@@ -118,3 +118,55 @@ func TestMountOptionsStripsRWVariants(t *testing.T) {
 		t.Fatalf("MountOptions=%v, want %v", got, want)
 	}
 }
+
+func TestNodeAffinityAndVolumeMetadata(t *testing.T) {
+	p := pool(datadockv1alpha1.PoolVolumeSource{NFS: &datadockv1alpha1.NFSPoolSource{Server: "10.0.0.1", Path: "/pub"}})
+	p.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{
+		Required: &corev1.NodeSelector{
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+				MatchExpressions: []corev1.NodeSelectorRequirement{{
+					Key:      "topology.kubernetes.io/zone",
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{"zone-a"},
+				}},
+			}},
+		},
+	}
+	p.Spec.VolumeMetadata = &datadockv1alpha1.VolumeMetadata{
+		Labels:      map[string]string{"team": "infra", datadockv1alpha1.LabelManaged: "false"},
+		Annotations: map[string]string{"backup.velero.io/exclude": "true"},
+	}
+
+	proj := ForPool(p, "ns-a")
+	pv := proj.PersistentVolume()
+	pvc := proj.PersistentVolumeClaim()
+
+	if pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required.NodeSelectorTerms[0].MatchExpressions[0].Values[0] != "zone-a" {
+		t.Fatalf("nodeAffinity not projected: %+v", pv.Spec.NodeAffinity)
+	}
+	if pv.Labels["team"] != "infra" || pv.Labels[datadockv1alpha1.LabelManaged] != "true" {
+		t.Fatalf("pv labels: %v", pv.Labels)
+	}
+	if pvc.Annotations["backup.velero.io/exclude"] != "true" {
+		t.Fatalf("pvc annotations: %v", pvc.Annotations)
+	}
+}
+
+func TestTenantManagedIsolation(t *testing.T) {
+	nfsPool := pool(datadockv1alpha1.PoolVolumeSource{NFS: &datadockv1alpha1.NFSPoolSource{Server: "10.0.0.1", Path: "/tenants"}})
+	nfsPool.Spec.Purpose = datadockv1alpha1.PoolPurposeTenantManaged
+	pv := ForPool(nfsPool, "team-x").PersistentVolume()
+	if pv.Spec.NFS.Path != "/tenants/team-x" {
+		t.Fatalf("tenant NFS path = %q, want /tenants/team-x", pv.Spec.NFS.Path)
+	}
+
+	csiPool := pool(datadockv1alpha1.PoolVolumeSource{CSI: &datadockv1alpha1.CSIPoolSource{
+		Driver:           "cephfs.csi.ceph.com",
+		VolumeAttributes: map[string]string{"rootPath": "/tenants/{namespace}", "pool": "{pool}"},
+	}})
+	csiPool.Spec.Purpose = datadockv1alpha1.PoolPurposeTenantManaged
+	csiPV := ForPool(csiPool, "team-y").PersistentVolume()
+	if csiPV.Spec.CSI.VolumeAttributes["rootPath"] != "/tenants/team-y" || csiPV.Spec.CSI.VolumeAttributes["pool"] != "public-main" {
+		t.Fatalf("tenant CSI volumeAttributes = %v", csiPV.Spec.CSI.VolumeAttributes)
+	}
+}

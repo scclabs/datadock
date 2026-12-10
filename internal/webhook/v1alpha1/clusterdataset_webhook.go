@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,13 +46,24 @@ type ClusterDatasetValidator struct {
 
 // ValidateCreate implements admission.Validator.
 func (v *ClusterDatasetValidator) ValidateCreate(ctx context.Context, obj *datadockv1alpha1.ClusterDataset) (admission.Warnings, error) {
+	if err := validateDatasetNamespaceSelector(obj.Spec.NamespaceSelector); err != nil {
+		return nil, err
+	}
 	return nil, v.validatePool(ctx, obj)
 }
 
 // ValidateUpdate implements admission.Validator.
-func (v *ClusterDatasetValidator) ValidateUpdate(_ context.Context, oldObj, newObj *datadockv1alpha1.ClusterDataset) (admission.Warnings, error) {
+func (v *ClusterDatasetValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *datadockv1alpha1.ClusterDataset) (admission.Warnings, error) {
 	if !newObj.DeletionTimestamp.IsZero() {
 		return nil, nil
+	}
+	if err := validateDatasetNamespaceSelector(newObj.Spec.NamespaceSelector); err != nil {
+		return nil, err
+	}
+	if newObj.Spec.NamespaceSelector != nil {
+		if err := v.validatePoolAllowsRestriction(ctx, newObj.Spec.PoolRef); err != nil {
+			return nil, err
+		}
 	}
 	for _, old := range oldObj.Spec.Versions {
 		if old.State != datadockv1alpha1.VersionStateReady && old.State != datadockv1alpha1.VersionStateDeprecated {
@@ -76,6 +88,30 @@ func (v *ClusterDatasetValidator) ValidateDelete(_ context.Context, _ *datadockv
 	return nil, nil
 }
 
+func validateDatasetNamespaceSelector(sel *metav1.LabelSelector) error {
+	if sel == nil {
+		return nil
+	}
+	if _, err := metav1.LabelSelectorAsSelector(sel); err != nil {
+		return fmt.Errorf("spec.namespaceSelector: %w", err)
+	}
+	return nil
+}
+
+func (v *ClusterDatasetValidator) validatePoolAllowsRestriction(ctx context.Context, poolRef string) error {
+	pool := &datadockv1alpha1.ClusterDatasetPool{}
+	if err := v.Client.Get(ctx, types.NamespacedName{Name: poolRef}, pool); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("spec.poolRef: ClusterDatasetPool %q not found", poolRef)
+		}
+		return err
+	}
+	if pool.EffectiveAllowWholePoolMount() {
+		return fmt.Errorf("spec.namespaceSelector requires ClusterDatasetPool %q to set spec.allowWholePoolMount=false", poolRef)
+	}
+	return nil
+}
+
 func (v *ClusterDatasetValidator) validatePool(ctx context.Context, d *datadockv1alpha1.ClusterDataset) error {
 	pool := &datadockv1alpha1.ClusterDatasetPool{}
 	if err := v.Client.Get(ctx, types.NamespacedName{Name: d.Spec.PoolRef}, pool); err != nil {
@@ -89,6 +125,9 @@ func (v *ClusterDatasetValidator) validatePool(ctx context.Context, d *datadockv
 	}
 	if !pool.DeletionTimestamp.IsZero() {
 		return fmt.Errorf("spec.poolRef: ClusterDatasetPool %q is being deleted", d.Spec.PoolRef)
+	}
+	if d.Spec.NamespaceSelector != nil && pool.EffectiveAllowWholePoolMount() {
+		return fmt.Errorf("spec.namespaceSelector requires ClusterDatasetPool %q to set spec.allowWholePoolMount=false", d.Spec.PoolRef)
 	}
 	return nil
 }

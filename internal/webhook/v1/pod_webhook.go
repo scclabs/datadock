@@ -25,6 +25,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
+	"github.com/scclabs/datadock/internal/metrics"
 	"github.com/scclabs/datadock/internal/mounts"
 	"github.com/scclabs/datadock/internal/naming"
 	"github.com/scclabs/datadock/internal/selection"
@@ -77,66 +79,98 @@ type entry struct {
 	resolved   datadockv1alpha1.ResolvedMount
 	env        string
 	dataset    string
+	datasetKey string
 	containers []string
 }
 
 // Handle implements admission.Handler.
 func (m *PodMutator) Handle(ctx context.Context, req admission.Request) admission.Response {
+	start := time.Now()
+	defer func() {
+		metrics.WebhookDurationSeconds.WithLabelValues("pod-mutator").Observe(time.Since(start).Seconds())
+	}()
+
 	pod := &corev1.Pod{}
 	if err := m.Decoder.Decode(req, pod); err != nil {
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultErrored, metrics.ReasonOther).Inc()
 		return admission.Errored(http.StatusBadRequest, err)
 	}
 	if _, forgedInjected := pod.Annotations[datadockv1alpha1.AnnotationInjected]; forgedInjected {
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultDenied, metrics.ReasonForgedAnnotation).Inc()
 		return admission.Denied(fmt.Sprintf("%s is managed by datadock and must not be set on pod creation", datadockv1alpha1.AnnotationInjected))
 	}
 	if _, forgedResolved := pod.Annotations[datadockv1alpha1.AnnotationResolved]; forgedResolved {
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultDenied, metrics.ReasonForgedAnnotation).Inc()
 		return admission.Denied(fmt.Sprintf("%s is managed by datadock and must not be set on pod creation", datadockv1alpha1.AnnotationResolved))
 	}
 	raw, ok := pod.Annotations[datadockv1alpha1.AnnotationMounts]
 	if !ok {
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultAllowed, metrics.ReasonNone).Inc()
 		return admission.Allowed("")
 	}
 	if req.Namespace == "" {
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultDenied, metrics.ReasonOther).Inc()
 		return admission.Denied("pod namespace is required")
 	}
 
 	entries, warnings, err := m.resolve(ctx, req.Namespace, raw)
 	if err != nil {
 		if apierrors.IsNotFound(err) || isDenial(err) {
+			metrics.WebhookPodMutations.WithLabelValues(metrics.ResultDenied, denialReason(err)).Inc()
 			return admission.Denied(err.Error())
 		}
 		podlog.Error(err, "Failed to resolve dataset mounts", "namespace", req.Namespace)
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultErrored, metrics.ReasonOther).Inc()
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
 	if err := inject(pod, entries); err != nil {
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultDenied, metrics.ReasonVolumeConflict).Inc()
 		return admission.Denied(err.Error())
 	}
 
 	out, err := json.Marshal(pod)
 	if err != nil {
+		metrics.WebhookPodMutations.WithLabelValues(metrics.ResultErrored, metrics.ReasonOther).Inc()
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
+	metrics.WebhookPodMutations.WithLabelValues(metrics.ResultMutated, metrics.ReasonNone).Inc()
 	resp := admission.PatchResponseFromRaw(req.Object.Raw, out)
 	resp.Warnings = warnings
 	return resp
 }
 
-type denial struct{ msg string }
+type denial struct {
+	reason string
+	msg    string
+}
 
 func (d denial) Error() string { return d.msg }
 
-func deny(format string, args ...any) error { return denial{fmt.Sprintf(format, args...)} }
+func deny(format string, args ...any) error {
+	return denial{reason: metrics.ReasonOther, msg: fmt.Sprintf(format, args...)}
+}
+
+func denyWithReason(reason, format string, args ...any) error {
+	return denial{reason: reason, msg: fmt.Sprintf(format, args...)}
+}
 
 func isDenial(err error) bool {
 	_, ok := err.(denial)
 	return ok
 }
 
+func denialReason(err error) string {
+	if d, ok := err.(denial); ok && d.reason != "" {
+		return d.reason
+	}
+	return metrics.ReasonOther
+}
+
 // resolve turns the annotation into concrete mounts.
 func (m *PodMutator) resolve(ctx context.Context, namespace, raw string) ([]entry, []string, error) {
 	reqs, err := mounts.Parse(raw)
 	if err != nil {
-		return nil, nil, deny("%v", err)
+		return nil, nil, denyWithReason(metrics.ReasonInvalidAnnotation, "%v", err)
 	}
 	ns := &corev1.Namespace{}
 	if err := m.Client.Get(ctx, types.NamespacedName{Name: namespace}, ns); err != nil {
@@ -150,7 +184,16 @@ func (m *PodMutator) resolve(ctx context.Context, namespace, raw string) ([]entr
 	for _, r := range reqs {
 		switch {
 		case r.Name != "":
-			e, warn, err := m.resolveDataset(ctx, ns, r)
+			var (
+				e    entry
+				warn string
+				err  error
+			)
+			if r.Kind == datadockv1alpha1.MountKindDataset {
+				e, warn, err = m.resolveTenantDataset(ctx, ns, r)
+			} else {
+				e, warn, err = m.resolveClusterDataset(ctx, ns, r)
+			}
 			if err != nil {
 				return nil, nil, err
 			}
@@ -165,13 +208,22 @@ func (m *PodMutator) resolve(ctx context.Context, namespace, raw string) ([]entr
 			}
 			entries = append(entries, es...)
 		default:
-			pool, err := m.usablePool(ctx, ns, r.Pool)
+			pool, err := m.usablePool(ctx, ns, r.Pool, datadockv1alpha1.PoolPurposePublic)
 			if err != nil {
 				return nil, nil, err
 			}
+			if !pool.EffectiveAllowWholePoolMount() {
+				return nil, nil, denyWithReason(metrics.ReasonWholePoolDisallowed, "ClusterDatasetPool %q does not allow whole-pool mounts", pool.Name)
+			}
+			env := naming.PoolEnv(pool.Name)
+			if r.DisableEnv {
+				env = ""
+			} else if r.EnvName != "" {
+				env = r.EnvName
+			}
 			entries = append(entries, entry{
 				resolved:   datadockv1alpha1.ResolvedMount{Kind: "Pool", Pool: pool.Name, MountPath: r.MountPath},
-				env:        naming.PoolEnv(pool.Name),
+				env:        env,
 				containers: r.ContainerNames,
 			})
 		}
@@ -179,11 +231,11 @@ func (m *PodMutator) resolve(ctx context.Context, namespace, raw string) ([]entr
 	return entries, warnings, checkConflicts(entries)
 }
 
-func (m *PodMutator) resolveDataset(ctx context.Context, ns *corev1.Namespace, r datadockv1alpha1.MountRequest) (entry, string, error) {
+func (m *PodMutator) resolveClusterDataset(ctx context.Context, ns *corev1.Namespace, r datadockv1alpha1.MountRequest) (entry, string, error) {
 	ds := &datadockv1alpha1.ClusterDataset{}
 	if err := m.Client.Get(ctx, types.NamespacedName{Name: r.Name}, ds); err != nil {
 		if apierrors.IsNotFound(err) {
-			return entry{}, "", deny("ClusterDataset %q not found", r.Name)
+			return entry{}, "", denyWithReason(metrics.ReasonDatasetNotFound, "ClusterDataset %q not found", r.Name)
 		}
 		return entry{}, "", err
 	}
@@ -192,30 +244,104 @@ func (m *PodMutator) resolveDataset(ctx context.Context, ns *corev1.Namespace, r
 		version = ds.Spec.DefaultVersion
 	}
 	if version == "" {
-		return entry{}, "", deny("ClusterDataset %q has no defaultVersion; set version explicitly", r.Name)
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "ClusterDataset %q has no defaultVersion; set version explicitly", r.Name)
 	}
 	v, ok := ds.FindVersion(version)
 	if !ok {
-		return entry{}, "", deny("ClusterDataset %q has no version %q", r.Name, version)
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "ClusterDataset %q has no version %q", r.Name, version)
 	}
 	if !v.Mountable() {
-		return entry{}, "", deny("ClusterDataset %q version %q is %s and cannot be mounted yet", r.Name, version, v.State)
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "ClusterDataset %q version %q is %s and cannot be mounted yet", r.Name, version, v.State)
 	}
-	pool, err := m.usablePool(ctx, ns, ds.Spec.PoolRef)
+	pool, err := m.usablePool(ctx, ns, ds.Spec.PoolRef, datadockv1alpha1.PoolPurposePublic)
+	if err != nil {
+		return entry{}, "", err
+	}
+	if ds.Spec.NamespaceSelector != nil {
+		allowed, err := selection.MatchesNamespaceSelector(ds.Spec.NamespaceSelector, ns)
+		if err != nil {
+			return entry{}, "", denyWithReason(metrics.ReasonDatasetAccessDenied, "ClusterDataset %q: %v", ds.Name, err)
+		}
+		if !allowed {
+			return entry{}, "", denyWithReason(metrics.ReasonDatasetAccessDenied, "ClusterDataset %q is not accessible in namespace %q", ds.Name, ns.Name)
+		}
+	}
+	warn := ""
+	if v.State == datadockv1alpha1.VersionStateDeprecated {
+		warn = fmt.Sprintf("ClusterDataset %q version %q is deprecated", r.Name, version)
+		metrics.WebhookDeprecatedMounts.WithLabelValues(r.Name, version).Inc()
+	}
+	subPath := ds.SubPath(version)
+	if r.SubPath != "" {
+		subPath = subPath + "/" + r.SubPath
+	}
+	env := naming.DatasetEnv(ds.Name)
+	if r.DisableEnv {
+		env = ""
+	} else if r.EnvName != "" {
+		env = r.EnvName
+	}
+	return entry{
+		resolved: datadockv1alpha1.ResolvedMount{
+			Kind: string(datadockv1alpha1.MountKindClusterDataset), Name: ds.Name, Version: version,
+			Pool: pool.Name, SubPath: subPath, MountPath: r.MountPath,
+		},
+		env:        env,
+		dataset:    ds.Name,
+		datasetKey: string(datadockv1alpha1.MountKindClusterDataset) + "/" + ds.Name + "/" + r.SubPath,
+		containers: r.ContainerNames,
+	}, warn, nil
+}
+
+func (m *PodMutator) resolveTenantDataset(ctx context.Context, ns *corev1.Namespace, r datadockv1alpha1.MountRequest) (entry, string, error) {
+	ds := &datadockv1alpha1.Dataset{}
+	if err := m.Client.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: r.Name}, ds); err != nil {
+		if apierrors.IsNotFound(err) {
+			return entry{}, "", denyWithReason(metrics.ReasonDatasetNotFound, "Dataset %s/%s not found", ns.Name, r.Name)
+		}
+		return entry{}, "", err
+	}
+	version := r.Version
+	if version == "" {
+		version = ds.Spec.DefaultVersion
+	}
+	if version == "" {
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "Dataset %s/%s has no defaultVersion; set version explicitly", ns.Name, r.Name)
+	}
+	v, ok := ds.FindVersion(version)
+	if !ok {
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "Dataset %s/%s has no version %q", ns.Name, r.Name, version)
+	}
+	if !v.Mountable() {
+		return entry{}, "", denyWithReason(metrics.ReasonVersionNotReady, "Dataset %s/%s version %q is %s and cannot be mounted yet", ns.Name, r.Name, version, v.State)
+	}
+	pool, err := m.usablePool(ctx, ns, ds.Spec.PoolRef, datadockv1alpha1.PoolPurposeTenantManaged)
 	if err != nil {
 		return entry{}, "", err
 	}
 	warn := ""
 	if v.State == datadockv1alpha1.VersionStateDeprecated {
-		warn = fmt.Sprintf("ClusterDataset %q version %q is deprecated", r.Name, version)
+		warn = fmt.Sprintf("Dataset %s/%s version %q is deprecated", ns.Name, r.Name, version)
+		metrics.WebhookDeprecatedMounts.WithLabelValues(ns.Name+"/"+r.Name, version).Inc()
+	}
+	subPath := ds.SubPath(version)
+	if r.SubPath != "" {
+		subPath = subPath + "/" + r.SubPath
+	}
+	env := naming.DatasetEnv(ds.Name)
+	if r.DisableEnv {
+		env = ""
+	} else if r.EnvName != "" {
+		env = r.EnvName
 	}
 	return entry{
 		resolved: datadockv1alpha1.ResolvedMount{
-			Kind: string(datadockv1alpha1.MountKindClusterDataset), Name: ds.Name, Version: version,
-			Pool: pool.Name, SubPath: ds.SubPath(version), MountPath: r.MountPath,
+			Kind: string(datadockv1alpha1.MountKindDataset), Name: ds.Name, Version: version,
+			Pool: pool.Name, SubPath: subPath, MountPath: r.MountPath,
 		},
-		env:        naming.DatasetEnv(ds.Name),
+		env:        env,
 		dataset:    ds.Name,
+		datasetKey: string(datadockv1alpha1.MountKindDataset) + "/" + ds.Name + "/" + r.SubPath,
 		containers: r.ContainerNames,
 	}, warn, nil
 }
@@ -229,7 +355,7 @@ func (m *PodMutator) resolveAllPools(ctx context.Context, ns *corev1.Namespace, 
 	var out []entry
 	for i := range pools.Items {
 		p := &pools.Items[i]
-		if !p.DeletionTimestamp.IsZero() {
+		if !p.DeletionTimestamp.IsZero() || p.EffectivePurpose() != datadockv1alpha1.PoolPurposePublic || !p.EffectiveAllowWholePoolMount() {
 			continue
 		}
 		ok, err := m.selectsPool(p, ns)
@@ -237,45 +363,51 @@ func (m *PodMutator) resolveAllPools(ctx context.Context, ns *corev1.Namespace, 
 			continue
 		}
 		mp := r.MountPath + "/" + p.Name
+		env := naming.PoolEnv(p.Name)
+		if r.DisableEnv {
+			env = ""
+		}
 		out = append(out, entry{
 			resolved:   datadockv1alpha1.ResolvedMount{Kind: "Pool", Pool: p.Name, MountPath: mp},
-			env:        naming.PoolEnv(p.Name),
+			env:        env,
 			containers: r.ContainerNames,
 		})
 	}
 	if len(out) == 0 {
-		return nil, deny("no ClusterDatasetPool is available in namespace %q", ns.Name)
+		return nil, denyWithReason(metrics.ReasonPoolNotSelected, "no ClusterDatasetPool is available in namespace %q", ns.Name)
 	}
 	// The parent directory is exported once for discovery.
-	out = append(out, entry{
-		resolved:   datadockv1alpha1.ResolvedMount{Kind: kindPoolRoot, MountPath: r.MountPath},
-		env:        naming.DatasetsRootEnv,
-		containers: r.ContainerNames,
-	})
+	if !r.DisableEnv {
+		out = append(out, entry{
+			resolved:   datadockv1alpha1.ResolvedMount{Kind: kindPoolRoot, MountPath: r.MountPath},
+			env:        naming.DatasetsRootEnv,
+			containers: r.ContainerNames,
+		})
+	}
 	return out, nil
 }
 
-// usablePool returns the pool if pods in ns may mount it.
-func (m *PodMutator) usablePool(ctx context.Context, ns *corev1.Namespace, name string) (*datadockv1alpha1.ClusterDatasetPool, error) {
+// usablePool returns the pool if pods in ns may mount it for wantPurpose.
+func (m *PodMutator) usablePool(ctx context.Context, ns *corev1.Namespace, name string, wantPurpose datadockv1alpha1.PoolPurpose) (*datadockv1alpha1.ClusterDatasetPool, error) {
 	pool := &datadockv1alpha1.ClusterDatasetPool{}
 	if err := m.Client.Get(ctx, types.NamespacedName{Name: name}, pool); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, deny("ClusterDatasetPool %q not found", name)
+			return nil, denyWithReason(metrics.ReasonPoolNotFound, "ClusterDatasetPool %q not found", name)
 		}
 		return nil, err
 	}
-	if pool.EffectivePurpose() != datadockv1alpha1.PoolPurposePublic {
-		return nil, deny("ClusterDatasetPool %q is not a public pool", name)
+	if pool.EffectivePurpose() != wantPurpose {
+		return nil, denyWithReason(metrics.ReasonPoolNotSelected, "ClusterDatasetPool %q has purpose %s, expected %s", name, pool.EffectivePurpose(), wantPurpose)
 	}
 	if !pool.DeletionTimestamp.IsZero() {
-		return nil, deny("ClusterDatasetPool %q is being deleted", name)
+		return nil, denyWithReason(metrics.ReasonPoolNotSelected, "ClusterDatasetPool %q is being deleted", name)
 	}
 	ok, err := m.selectsPool(pool, ns)
 	if err != nil {
 		return nil, deny("ClusterDatasetPool %q: %v", name, err)
 	}
 	if !ok {
-		return nil, deny("ClusterDatasetPool %q is not available in namespace %q (namespace does not match its namespaceSelector)", name, ns.Name)
+		return nil, denyWithReason(metrics.ReasonPoolNotSelected, "ClusterDatasetPool %q is not available in namespace %q (namespace does not match its namespaceSelector)", name, ns.Name)
 	}
 	return pool, nil
 }
@@ -303,30 +435,32 @@ func checkConflicts(entries []entry) error {
 	ancestorPaths := make(map[string]string, len(entries))
 
 	for _, e := range entries {
-		if e.dataset != "" {
-			if _, exists := datasets[e.dataset]; exists {
-				return deny("ClusterDataset %q is requested more than once", e.dataset)
+		if e.datasetKey != "" {
+			if _, exists := datasets[e.datasetKey]; exists {
+				return denyWithReason(metrics.ReasonPathConflict, "%s %q is requested more than once", e.resolved.Kind, e.dataset)
 			}
-			datasets[e.dataset] = struct{}{}
+			datasets[e.datasetKey] = struct{}{}
 		}
-		if _, exists := envs[e.env]; exists {
-			return deny("mounts produce the environment variable %s more than once", e.env)
+		if e.env != "" {
+			if _, exists := envs[e.env]; exists {
+				return denyWithReason(metrics.ReasonPathConflict, "mounts produce the environment variable %s more than once", e.env)
+			}
+			envs[e.env] = struct{}{}
 		}
-		envs[e.env] = struct{}{}
 		if e.resolved.Kind == kindPoolRoot {
 			// Not a mount: only an environment variable for the parent directory.
 			continue
 		}
 		mp := e.resolved.MountPath
 		if prev, exists := exactPaths[mp]; exists {
-			return deny("mountPath %q overlaps %q", mp, prev)
+			return denyWithReason(metrics.ReasonPathConflict, "mountPath %q overlaps %q", mp, prev)
 		}
 		if child, exists := ancestorPaths[mp]; exists {
-			return deny("mountPath %q overlaps %q", mp, child)
+			return denyWithReason(metrics.ReasonPathConflict, "mountPath %q overlaps %q", mp, child)
 		}
 		for dir := path.Dir(mp); dir != "/"; dir = path.Dir(dir) {
 			if prev, exists := exactPaths[dir]; exists {
-				return deny("mountPath %q overlaps %q", mp, prev)
+				return denyWithReason(metrics.ReasonPathConflict, "mountPath %q overlaps %q", mp, prev)
 			}
 		}
 		exactPaths[mp] = mp
@@ -499,14 +633,16 @@ func injectEntry(idx *containerIndex, e entry) error {
 				ReadOnly:  true,
 			})
 		}
-		envSet := idx.existingEnvs[c]
-		if _, exists := envSet[e.env]; !exists {
-			if envSet == nil {
-				envSet = make(map[string]struct{}, 4)
-				idx.existingEnvs[c] = envSet
+		if e.env != "" {
+			envSet := idx.existingEnvs[c]
+			if _, exists := envSet[e.env]; !exists {
+				if envSet == nil {
+					envSet = make(map[string]struct{}, 4)
+					idx.existingEnvs[c] = envSet
+				}
+				envSet[e.env] = struct{}{}
+				c.Env = append(c.Env, corev1.EnvVar{Name: e.env, Value: e.resolved.MountPath})
 			}
-			envSet[e.env] = struct{}{}
-			c.Env = append(c.Env, corev1.EnvVar{Name: e.env, Value: e.resolved.MountPath})
 		}
 	}
 	return nil

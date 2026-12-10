@@ -54,6 +54,7 @@ spec:
             - --cert-service-name={{ include "datadock.webhookService" . }}
             - --mutating-webhook-configuration={{ include "datadock.mutatingName" . }}
             - --validating-webhook-configuration={{ include "datadock.validatingName" . }}
+            - --workload-validation-mode={{ .Values.webhook.workloadValidation.mode }}
             - --zap-log-level={{ .Values.logLevel }}
           env:
             - name: POD_NAMESPACE

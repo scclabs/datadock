@@ -78,6 +78,55 @@ spec:
                 maxLength: 256
                 minLength: 1
                 type: string
+              namespaceSelector:
+                description: |-
+                  namespaceSelector optionally restricts which namespaces (within the
+                  pool's selected namespaces) may mount this dataset. When set, the
+                  referenced pool must have allowWholePoolMount set to false.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
               poolRef:
                 description: poolRef names the ClusterDatasetPool holding the data.
                   Immutable.
@@ -100,11 +149,20 @@ spec:
                 items:
                   description: DatasetVersion is one immutable directory of a dataset.
                   properties:
+                    digest:
+                      description: digest is an optional integrity digest (e.g. sha256:...)
+                        recorded at publish time.
+                      maxLength: 128
+                      type: string
                     fileCount:
                       description: fileCount for display.
                       format: int64
                       minimum: 0
                       type: integer
+                    publishedAt:
+                      description: publishedAt records when this version was published.
+                      format: date-time
+                      type: string
                     size:
                       description: size for display, e.g. 1.2TiB.
                       maxLength: 32

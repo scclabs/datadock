@@ -128,3 +128,54 @@ webhooks:
     failurePolicy: Fail
     sideEffects: None
     timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+  - name: vdataset-v1alpha1.datadock.scclabs.dev
+    admissionReviewVersions: [v1]
+    clientConfig:
+      service:
+        name: {{ include "datadock.webhookService" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-datadock-scclabs-dev-v1alpha1-dataset
+    rules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [datadock.scclabs.dev]
+        apiVersions: [v1alpha1]
+        resources: [datasets]
+    failurePolicy: Fail
+    sideEffects: None
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+  {{- if .Values.webhook.workloadValidation.enabled }}
+  - name: vworkload.datadock.scclabs.dev
+    admissionReviewVersions: [v1]
+    clientConfig:
+      service:
+        name: {{ include "datadock.webhookService" . }}
+        namespace: {{ .Release.Namespace }}
+        path: /validate-datadock-workload
+    rules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [apps]
+        apiVersions: [v1]
+        resources: [deployments, statefulsets, daemonsets]
+      - operations: [CREATE, UPDATE]
+        apiGroups: [batch]
+        apiVersions: [v1]
+        resources: [jobs, cronjobs]
+    matchConditions:
+      - name: has-template-mounts-annotation
+        expression: >-
+          (has(object.spec.template) && has(object.spec.template.metadata) &&
+          has(object.spec.template.metadata.annotations) &&
+          'datadock.scclabs.dev/mounts' in object.spec.template.metadata.annotations) ||
+          (has(object.spec.jobTemplate) && has(object.spec.jobTemplate.spec.template) &&
+          has(object.spec.jobTemplate.spec.template.metadata) &&
+          has(object.spec.jobTemplate.spec.template.metadata.annotations) &&
+          'datadock.scclabs.dev/mounts' in object.spec.jobTemplate.spec.template.metadata.annotations)
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: {{ include "datadock.excludedNamespaces" . }}
+    failurePolicy: {{ if eq .Values.webhook.workloadValidation.mode "enforce" }}Fail{{ else }}Ignore{{ end }}
+    sideEffects: None
+    timeoutSeconds: {{ .Values.webhook.timeoutSeconds }}
+  {{- end }}

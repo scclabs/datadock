@@ -76,11 +76,26 @@ func Selects(pool *datadockv1alpha1.ClusterDatasetPool, ns *corev1.Namespace, ex
 }
 
 // PoolAndNamespaceEligible checks non-selector constraints on pool and ns.
+// Both Public and TenantManaged pools are projected into selected namespaces.
 func PoolAndNamespaceEligible(pool *datadockv1alpha1.ClusterDatasetPool, ns *corev1.Namespace, excluded Excluded) bool {
-	if pool.EffectivePurpose() != datadockv1alpha1.PoolPurposePublic {
+	purpose := pool.EffectivePurpose()
+	if purpose != datadockv1alpha1.PoolPurposePublic && purpose != datadockv1alpha1.PoolPurposeTenantManaged {
 		return false
 	}
 	return !excluded.Has(ns.Name) && ns.DeletionTimestamp == nil
+}
+
+// MatchesNamespaceSelector checks whether ns matches an optional dataset-level
+// namespaceSelector. A nil selector matches all namespaces.
+func MatchesNamespaceSelector(sel *metav1.LabelSelector, ns *corev1.Namespace) (bool, error) {
+	if sel == nil {
+		return true, nil
+	}
+	compiled, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil {
+		return false, fmt.Errorf("invalid namespaceSelector: %w", err)
+	}
+	return compiled.Matches(labels.Set(ns.Labels)), nil
 }
 
 // SelectsCompiled checks whether pool (with pre-compiled selector sel) selects ns.

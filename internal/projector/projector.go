@@ -39,13 +39,28 @@ type Projection struct {
 	Capacity         resource.Quantity
 	StorageClassName string
 	MountOptions     []string
+	NodeAffinity     *corev1.VolumeNodeAffinity
 	Source           corev1.PersistentVolumeSource
 	Labels           map[string]string
+	Annotations      map[string]string
 	OwnerReferences  []metav1.OwnerReference
 }
 
 // ForPool renders the projection of a pool into namespace.
 func ForPool(pool *datadockv1alpha1.ClusterDatasetPool, namespace string) Projection {
+	lbls := map[string]string{}
+	var anns map[string]string
+	if pool.Spec.VolumeMetadata != nil {
+		maps.Copy(lbls, pool.Spec.VolumeMetadata.Labels)
+		if len(pool.Spec.VolumeMetadata.Annotations) > 0 {
+			anns = copyMap(pool.Spec.VolumeMetadata.Annotations)
+		}
+	}
+	// Managed labels always take precedence.
+	lbls[datadockv1alpha1.LabelManaged] = datadockv1alpha1.LabelManagedValue
+	lbls[datadockv1alpha1.LabelPool] = pool.Name
+	lbls[datadockv1alpha1.LabelTargetNS] = namespace
+
 	p := Projection{
 		PVName:           naming.PVName(pool.Name, namespace),
 		ClaimName:        naming.ClaimName(pool.Name),
@@ -53,11 +68,9 @@ func ForPool(pool *datadockv1alpha1.ClusterDatasetPool, namespace string) Projec
 		Capacity:         pool.Spec.Capacity,
 		StorageClassName: pool.EffectiveStorageClassName(),
 		MountOptions:     MountOptions(pool.Spec.MountOptions, !pool.Spec.DisableROMountOption),
-		Labels: map[string]string{
-			datadockv1alpha1.LabelManaged:  datadockv1alpha1.LabelManagedValue,
-			datadockv1alpha1.LabelPool:     pool.Name,
-			datadockv1alpha1.LabelTargetNS: namespace,
-		},
+		NodeAffinity:     pool.Spec.NodeAffinity.DeepCopy(),
+		Labels:           lbls,
+		Annotations:      anns,
 	}
 	if pool.UID != "" {
 		p.OwnerReferences = []metav1.OwnerReference{{
@@ -68,6 +81,7 @@ func ForPool(pool *datadockv1alpha1.ClusterDatasetPool, namespace string) Projec
 			BlockOwnerDeletion: new(false),
 		}}
 	}
+	isTenant := pool.EffectivePurpose() == datadockv1alpha1.PoolPurposeTenantManaged
 	switch {
 	case pool.Spec.Source.CSI != nil:
 		c := pool.Spec.Source.CSI
@@ -75,19 +89,29 @@ func ForPool(pool *datadockv1alpha1.ClusterDatasetPool, namespace string) Projec
 		if tmpl == "" {
 			tmpl = datadockv1alpha1.DefaultVolumeHandleTemplate
 		}
+		attrs := copyMap(c.VolumeAttributes)
+		if isTenant && len(attrs) > 0 {
+			for k, v := range attrs {
+				attrs[k] = naming.VolumeHandle(v, pool.Name, namespace)
+			}
+		}
 		p.Source.CSI = &corev1.CSIPersistentVolumeSource{
 			Driver:               c.Driver,
 			VolumeHandle:         naming.VolumeHandle(tmpl, pool.Name, namespace),
 			ReadOnly:             true,
 			FSType:               c.FSType,
-			VolumeAttributes:     copyMap(c.VolumeAttributes),
+			VolumeAttributes:     attrs,
 			NodePublishSecretRef: c.NodePublishSecretRef.DeepCopy(),
 			NodeStageSecretRef:   c.NodeStageSecretRef.DeepCopy(),
 		}
 	case pool.Spec.Source.NFS != nil:
+		nfsPath := pool.Spec.Source.NFS.Path
+		if isTenant {
+			nfsPath = strings.TrimRight(nfsPath, "/") + "/" + namespace
+		}
 		p.Source.NFS = &corev1.NFSVolumeSource{
 			Server:   pool.Spec.Source.NFS.Server,
-			Path:     pool.Spec.Source.NFS.Path,
+			Path:     nfsPath,
 			ReadOnly: true,
 		}
 	}
@@ -142,6 +166,7 @@ func (p Projection) PersistentVolume() *corev1.PersistentVolume {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            p.PVName,
 			Labels:          copyMap(p.Labels),
+			Annotations:     copyMap(p.Annotations),
 			OwnerReferences: slices.Clone(p.OwnerReferences),
 		},
 		Spec: corev1.PersistentVolumeSpec{
@@ -151,6 +176,7 @@ func (p Projection) PersistentVolume() *corev1.PersistentVolume {
 			StorageClassName:              p.StorageClassName,
 			MountOptions:                  slices.Clone(p.MountOptions),
 			VolumeMode:                    new(corev1.PersistentVolumeFilesystem),
+			NodeAffinity:                  p.NodeAffinity.DeepCopy(),
 			ClaimRef: &corev1.ObjectReference{
 				APIVersion: "v1",
 				Kind:       "PersistentVolumeClaim",
@@ -169,6 +195,7 @@ func (p Projection) PersistentVolumeClaim() *corev1.PersistentVolumeClaim {
 			Name:            p.ClaimName,
 			Namespace:       p.Namespace,
 			Labels:          copyMap(p.Labels),
+			Annotations:     copyMap(p.Annotations),
 			OwnerReferences: slices.Clone(p.OwnerReferences),
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{

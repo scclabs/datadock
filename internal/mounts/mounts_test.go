@@ -24,9 +24,12 @@ import (
 func TestParse(t *testing.T) {
 	ok := []string{
 		`[{"name":"fineweb-edu","version":"v1","mountPath":"/dataset/fineweb"}]`,
+		`[{"name":"fineweb-edu","version":"v1","subPath":"train/shard-0","mountPath":"/dataset/train","envName":"TRAIN_DIR"}]`,
+		`[{"name":"fineweb-edu","version":"v1","mountPath":"/dataset/noenv","disableEnv":true}]`,
 		`[{"pool":"public-main","mountPath":"/datasets"}]`,
 		`[{"pool":"*","mountPath":"/datasets","containerNames":["dev"]}]`,
 		`[{"kind":"ClusterDataset","name":"a","mountPath":"/a"}]`,
+		`[{"kind":"Dataset","name":"private-ds","version":"v1","mountPath":"/data/private"}]`,
 	}
 	for _, raw := range ok {
 		if _, err := Parse(raw); err != nil {
@@ -37,17 +40,25 @@ func TestParse(t *testing.T) {
 	bad := map[string]string{
 		`{}`: "JSON array",
 		`[]`: "empty",
-		`[{"name":"a","pool":"p","mountPath":"/a"}]`:            "mutually exclusive",
-		`[{"mountPath":"/a"}]`:                                  "one of name or pool",
-		`[{"pool":"p","version":"v1","mountPath":"/a"}]`:        "version cannot",
-		`[{"kind":"Dataset","name":"a","mountPath":"/a"}]`:      "not supported",
-		`[{"name":"a","version":"current","mountPath":"/a"}]`:   "reserved",
-		`[{"name":"a","mountPath":"/a","extra":1}]`:             "unknown field",
-		`[{"name":"a","mountPath":"/a"}] {"extra":true}`:        "trailing data",
-		`[{"name":"../secret","mountPath":"/a"}]`:               "valid DNS label",
-		`[{"pool":"../secret","mountPath":"/a"}]`:               "DNS label",
-		`[{"name":"a","version":"../v1","mountPath":"/a"}]`:     "invalid characters",
-		`[{"name":"a","mountPath":"/a","containerNames":[""]}]`: "empty names",
+		`[{"name":"a","pool":"p","mountPath":"/a"}]`:                         "mutually exclusive",
+		`[{"mountPath":"/a"}]`:                                               "one of name or pool",
+		`[{"pool":"p","version":"v1","mountPath":"/a"}]`:                     "version cannot",
+		`[{"kind":"Unknown","name":"a","mountPath":"/a"}]`:                   "not supported",
+		`[{"kind":"Dataset","pool":"p","mountPath":"/a"}]`:                   "pool mount is not supported",
+		`[{"pool":"p","subPath":"sub","mountPath":"/a"}]`:                    "subPath cannot",
+		`[{"name":"a","subPath":"/abs","mountPath":"/a"}]`:                   "must be relative",
+		`[{"name":"a","subPath":"../escape","mountPath":"/a"}]`:              "traversal",
+		`[{"name":"a","subPath":"ok/../escape","mountPath":"/a"}]`:           "traversal",
+		`[{"name":"a","mountPath":"/a","envName":"1BAD"}]`:                   "POSIX",
+		`[{"name":"a","mountPath":"/a","envName":"GOOD","disableEnv":true}]`: "mutually exclusive",
+		`[{"pool":"*","mountPath":"/a","envName":"ALL"}]`:                    "wildcard pool",
+		`[{"name":"a","version":"current","mountPath":"/a"}]`:                "reserved",
+		`[{"name":"a","mountPath":"/a","extra":1}]`:                          "unknown field",
+		`[{"name":"a","mountPath":"/a"}] {"extra":true}`:                     "trailing data",
+		`[{"name":"../secret","mountPath":"/a"}]`:                            "valid DNS label",
+		`[{"pool":"../secret","mountPath":"/a"}]`:                            "DNS label",
+		`[{"name":"a","version":"../v1","mountPath":"/a"}]`:                  "invalid characters",
+		`[{"name":"a","mountPath":"/a","containerNames":[""]}]`:              "empty names",
 	}
 	for raw, want := range bad {
 		_, err := Parse(raw)

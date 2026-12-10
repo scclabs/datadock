@@ -116,6 +116,7 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(webhookv1alpha1.SetupClusterDatasetPoolWebhookWithManager(mgr)).To(Succeed())
 	Expect(webhookv1alpha1.SetupClusterDatasetWebhookWithManager(mgr)).To(Succeed())
+	Expect(webhookv1alpha1.SetupDatasetWebhookWithManager(mgr, selection.NewExcluded([]string{"kube-system"}))).To(Succeed())
 
 	// +kubebuilder:scaffold:webhook
 

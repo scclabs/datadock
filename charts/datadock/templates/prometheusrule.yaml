@@ -1,0 +1,40 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "datadock.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: datadock.rules
+      rules:
+        - alert: DatadockPoolDegraded
+          expr: datadock_pool_failed_namespaces > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ClusterDatasetPool {{`{{ $labels.pool }}`}} has projection failures"
+            description: "Pool {{`{{ $labels.pool }}`}} failed to project into {{`{{ $value }}`}} namespace(s) for more than 5 minutes."
+        - alert: DatadockPoolNotReady
+          expr: datadock_pool_ready == 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "ClusterDatasetPool {{`{{ $labels.pool }}`}} is not Ready"
+            description: "Pool {{`{{ $labels.pool }}`}} has been not Ready for more than 10 minutes."
+        - alert: DatadockWebhookHighErrorRate
+          expr: sum(rate(datadock_webhook_pod_mutations_total{result="errored"}[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "datadock pod webhook error rate is elevated"
+            description: "Pod mutating webhook is returning internal errors at {{`{{ $value }}`}} req/s."
+{{- end }}

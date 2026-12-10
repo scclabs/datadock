@@ -69,6 +69,19 @@ func Validate(r *datadockv1alpha1.MountRequest) error {
 	if r.Kind == "" {
 		r.Kind = datadockv1alpha1.MountKindClusterDataset
 	}
+	if err := validateTarget(r); err != nil {
+		return err
+	}
+	if err := validateEnvAndSubPath(r); err != nil {
+		return err
+	}
+	if err := validateContainerNames(r); err != nil {
+		return err
+	}
+	return ValidateMountPath(r.MountPath)
+}
+
+func validateTarget(r *datadockv1alpha1.MountRequest) error {
 	switch {
 	case r.Name != "" && r.Pool != "":
 		return errors.New("name and pool are mutually exclusive")
@@ -77,8 +90,12 @@ func Validate(r *datadockv1alpha1.MountRequest) error {
 	case r.Pool != "" && r.Version != "":
 		return errors.New("version cannot be combined with pool")
 	}
-	if r.Kind != datadockv1alpha1.MountKindClusterDataset {
-		return fmt.Errorf("kind %q is not supported yet; only %s is", r.Kind, datadockv1alpha1.MountKindClusterDataset)
+	if r.Kind != datadockv1alpha1.MountKindClusterDataset && r.Kind != datadockv1alpha1.MountKindDataset {
+		return fmt.Errorf("kind %q is not supported; must be %s or %s",
+			r.Kind, datadockv1alpha1.MountKindClusterDataset, datadockv1alpha1.MountKindDataset)
+	}
+	if r.Kind == datadockv1alpha1.MountKindDataset && r.Pool != "" {
+		return fmt.Errorf("pool mount is not supported for kind %s", datadockv1alpha1.MountKindDataset)
 	}
 	if r.Name != "" && !isDNSLabel(r.Name, 63) {
 		return fmt.Errorf("name %q must be a valid DNS label", r.Name)
@@ -94,19 +111,47 @@ func Validate(r *datadockv1alpha1.MountRequest) error {
 			return fmt.Errorf("version %q contains invalid characters", r.Version)
 		}
 	}
-	if len(r.ContainerNames) > 0 {
-		seen := make([]string, 0, len(r.ContainerNames))
-		for _, cn := range r.ContainerNames {
-			if cn == "" {
-				return errors.New("containerNames must not contain empty names")
-			}
-			if !slices.Contains(seen, cn) {
-				seen = append(seen, cn)
-			}
-		}
-		r.ContainerNames = seen
+	return nil
+}
+
+func validateEnvAndSubPath(r *datadockv1alpha1.MountRequest) error {
+	if r.Pool != "" && r.SubPath != "" {
+		return errors.New("subPath cannot be combined with pool")
 	}
-	return ValidateMountPath(r.MountPath)
+	if r.EnvName != "" && r.DisableEnv {
+		return errors.New("envName and disableEnv are mutually exclusive")
+	}
+	if r.Pool == datadockv1alpha1.PoolWildcard && r.EnvName != "" {
+		return errors.New("envName cannot be combined with wildcard pool")
+	}
+	if r.EnvName != "" && !isValidEnvName(r.EnvName) {
+		return fmt.Errorf("envName %q must be a valid POSIX environment variable name", r.EnvName)
+	}
+	if r.SubPath != "" {
+		cleanSub, err := ValidateSubPath(r.SubPath)
+		if err != nil {
+			return err
+		}
+		r.SubPath = cleanSub
+	}
+	return nil
+}
+
+func validateContainerNames(r *datadockv1alpha1.MountRequest) error {
+	if len(r.ContainerNames) == 0 {
+		return nil
+	}
+	seen := make([]string, 0, len(r.ContainerNames))
+	for _, cn := range r.ContainerNames {
+		if cn == "" {
+			return errors.New("containerNames must not contain empty names")
+		}
+		if !slices.Contains(seen, cn) {
+			seen = append(seen, cn)
+		}
+	}
+	r.ContainerNames = seen
+	return nil
 }
 
 // ValidateMountPath rejects relative, unclean and system paths.
@@ -125,6 +170,48 @@ func ValidateMountPath(p string) error {
 		return fmt.Errorf("mountPath %q would shadow a system directory", p)
 	}
 	return nil
+}
+
+// ValidateSubPath validates a relative subPath inside a dataset version and
+// returns its cleaned form.
+func ValidateSubPath(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("subPath must not be empty")
+	}
+	if strings.HasPrefix(p, "/") {
+		return "", fmt.Errorf("subPath %q must be relative", p)
+	}
+	if hasForbiddenPathChar(p) {
+		return "", fmt.Errorf("subPath %q contains a forbidden character", p)
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." || seg == "." || seg == "" {
+			return "", fmt.Errorf("subPath %q must be clean and must not contain traversal segments", p)
+		}
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("subPath %q escapes dataset root", p)
+	}
+	return cleaned, nil
+}
+
+func isValidEnvName(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func isDNSLabel(s string, maxLen int) bool {
