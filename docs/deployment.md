@@ -6,7 +6,7 @@
 
 ```sh
 helm install datadock oci://ghcr.io/scclabs/charts/datadock \
-  --version 0.2.0 --namespace datadock-system --create-namespace
+  --namespace datadock-system --create-namespace
 ```
 
 ## 核心 Values 参数

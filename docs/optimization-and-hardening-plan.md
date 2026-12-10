@@ -12,7 +12,7 @@
 | **性能与支撑规模** | 1. `metrics.ObserveDatasetVersions` 每次调用全量 `Reset()` + 遍历全部 Dataset（O(D) 且产生监控归零毛刺）；<br>2. 任意 Namespace 变更触发全部 Pool Reconcile（O(P×N) 放大）；<br>3. `ClusterDatasetPoolValidator` 全量 `List(ClusterDataset)` 未走索引；<br>4. `PodMutator` 数据集级 `NamespaceSelector` 与 `WorkloadValidator` 未命中 `SelectorCache`；<br>5. `publish.VerifyDataset` 循环内重复全量 `ScanPublished()`（O(D²) 磁盘 IO）；<br>6. `FindActivePodsUsing` / `kubectl-datadock usage` 全集群一次性 `List(Pod)`（十万级 Pod 易 OOM） | 关键热路径全部降至 **O(1)** 或 **O(变更集)**；消除 O(D²)/O(P×N) 放大；单实例支撑 **10,000+ Namespace × 10,000+ Dataset × 100,000+ Pod** |
 | **资源消耗** | 1. Informer Cache 保留了 `ClusterDataset`/`Dataset` 的大文本展示字段（`description` 最大 4KB、`tags` 等）；<br>2. `WebhookDeprecatedMounts` 按 `(dataset, version)` 无限基数打标签存在内存膨胀风险 | 通过 Cache Transform 裁剪非控制面字段降低 **70%–85% 控制器内存**；通过指标基数收敛保障 Prometheus 内存可控 |
 | **简化与去耦合** | 1. `ClusterDataset` 与 `Dataset` 在控制器、Webhook、CLI 中存在 5 处高度重复逻辑；<br>2. `api/` 保持零业务耦合，但部分文档/示例仍残存历史版本与特定环境标签 | 抽取通用版本/校验辅助函数，代码重复度下降 40%+；完全解耦外部项目 |
-| **文档与接口一致性** | `README.md`、`docs/*.md`、`config/samples/` 仍停留在 `v0.1.1`（如仍声称“首期仅支持 Public”“仅支持 ClusterDataset”“`datadock-publish` 仅 3 个子命令”） | 文档、示例、Helm Chart 与真实 API/代码 100% 同步 |
+| **文档与接口一致性** | `README.md`、`docs/*.md`、`config/samples/` 仍停留在早期设计（如仍声称“首期仅支持 Public”“仅支持 ClusterDataset”“`datadock-publish` 仅 3 个子命令”） | 文档、示例、Helm Chart 与真实 API/代码 100% 同步 |
 
 ---
 
@@ -143,7 +143,7 @@
 
 ### C3. 历史旧设计与文档/接口一致性全面对齐
 
-同步更新以下文档与配置，消除 `v0.1.1` 历史表述漂移：
+同步更新以下文档与配置，消除历史表述漂移：
 
 | 文件 | 需要清理/同步的内容 |
 |---|---|
@@ -153,7 +153,7 @@
 | `docs/deployment.md` | 补全 `metrics.serviceMonitor.*`、`metrics.prometheusRule.*`、`webhook.workloadValidation.*`、`admissionPolicy.requireWebhookInjection` 等 Helm Values 参数表 |
 | `docs/security-and-storage.md` | 补全 S1/S2 防护说明（Annotation 伪造阻断、手写 PVC 绕过阻断、`ephemeralContainers` 只读保护、`TenantManaged` 物理路径隔离） |
 | `config/samples/` | 新增 `pool-tenant.yaml`、`dataset-tenant.yaml`、`dataset-restricted.yaml`、`pod-subpath-and-tenant.yaml` |
-| `charts/datadock/Chart.yaml` | 将 `version` 与 `appVersion` 推进至 `0.2.0`，同步更新 `NOTES.txt` |
+| `charts/datadock/Chart.yaml` | 保持 Chart 元数据与 `NOTES.txt` 与最新能力一致（发布版本号由 Release CI 注入） |
 
 ---
 

@@ -1,6 +1,6 @@
 # datadock 常见功能演进与实施方案
 
-本文档基于 `datadock` 当前版本（`v0.1.1`）的架构与代码基线，系统梳理在多租户 AI/数据平台生产环境中最常见、高价值的扩展功能，并给出分阶段、可落地的技术实施方案。
+本文档基于 `datadock` 的架构与代码基线，系统梳理在多租户 AI/数据平台生产环境中最常见、高价值的扩展功能，并给出分阶段、可落地的技术实施方案。
 
 ---
 
@@ -21,16 +21,16 @@
 
 ## 2. 功能建议全景与优先级矩阵
 
-| 优先级 | 编号 | 功能模块 | 核心价值 | 改动范围 | API 兼容性 | 目标版本 |
+| 优先级 | 编号 | 功能模块 | 核心价值 | 改动范围 | API 兼容性 | 阶段 |
 |---|---|---|---|---|---|---|
-| **P0** | F1 | 业务可观测性与告警体系 | 补齐生产监控盲区，量化投影健康度与 Webhook 注入/拒绝分布 | `internal/metrics`、`internal/controller`、`internal/webhook`、`charts/` | 完全兼容 | `v0.2.0` |
-| **P0** | F2 | `datadock-publish` 发布闭环增强 | 自动回填 `size`/`fileCount`、数据完整性校验、目录与 CR 对账（`verify`/`sync`/`unpublish`） | `cmd/datadock-publish`、`internal/publish`、`api/v1alpha1` | 向后兼容 | `v0.2.0` |
-| **P0** | F3 | Pod 挂载体验增强 | 支持数据集内子目录挂载（`subPath`）、自定义环境变量名、池级禁用整池挂载开关 | `api/v1alpha1`、`internal/mounts`、`internal/webhook/v1` | 向后兼容 | `v0.2.0` |
-| **P1** | F4 | Shadow PV 拓扑亲和性与维护控制 | 解决存储仅在部分节点/可用区可达的调度问题；支持 `paused` 维护开关与元数据透传 | `api/v1alpha1`、`internal/projector`、`internal/controller` | 向后兼容 | `v0.3.0` |
-| **P1** | F5 | `kubectl-datadock` 运维与审计 CLI | 解答“谁在用某版本”“为何未投影/Pending”，提供提交前离线校验 | 新增 `cmd/kubectl-datadock` | 无 API 变更 | `v0.3.0` |
-| **P1** | F6 | 数据集级细粒度访问控制 | 支持受限/授权数据集按 Namespace 隔离，而不必为每个数据集单独建 Pool | `api/v1alpha1`、`internal/webhook/v1`、`internal/controller` | 向后兼容 | `v0.3.0` |
-| **P2** | F7 | 租户级数据集与私有池（Phase 2） | 兑现已预留的 `Dataset` CRD 与 `PoolPurposeTenantManaged`，支持团队自助发布 | `api/v1alpha1`、`internal/controller`、`internal/webhook`、`charts/` | 新增 CRD | `v0.4.0` |
-| **P2** | F8 | Workload 模板预校验与跨池迁移引导 | 在 Deployment/Job 创建阶段前置暴露挂载错误；提供多池平滑迁移能力 | `internal/webhook`、`cmd/kubectl-datadock`、`docs/` | 向后兼容 | `v0.4.0` |
+| **P0** | F1 | 业务可观测性与告警体系 | 补齐生产监控盲区，量化投影健康度与 Webhook 注入/拒绝分布 | `internal/metrics`、`internal/controller`、`internal/webhook`、`charts/` | 完全兼容 | 阶段一 |
+| **P0** | F2 | `datadock-publish` 发布闭环增强 | 自动回填 `size`/`fileCount`、数据完整性校验、目录与 CR 对账（`verify`/`sync`/`unpublish`） | `cmd/datadock-publish`、`internal/publish`、`api/v1alpha1` | 向后兼容 | 阶段一 |
+| **P0** | F3 | Pod 挂载体验增强 | 支持数据集内子目录挂载（`subPath`）、自定义环境变量名、池级禁用整池挂载开关 | `api/v1alpha1`、`internal/mounts`、`internal/webhook/v1` | 向后兼容 | 阶段一 |
+| **P1** | F4 | Shadow PV 拓扑亲和性与维护控制 | 解决存储仅在部分节点/可用区可达的调度问题；支持 `paused` 维护开关与元数据透传 | `api/v1alpha1`、`internal/projector`、`internal/controller` | 向后兼容 | 阶段二 |
+| **P1** | F5 | `kubectl-datadock` 运维与审计 CLI | 解答“谁在用某版本”“为何未投影/Pending”，提供提交前离线校验 | 新增 `cmd/kubectl-datadock` | 无 API 变更 | 阶段二 |
+| **P1** | F6 | 数据集级细粒度访问控制 | 支持受限/授权数据集按 Namespace 隔离，而不必为每个数据集单独建 Pool | `api/v1alpha1`、`internal/webhook/v1`、`internal/controller` | 向后兼容 | 阶段二 |
+| **P2** | F7 | 租户级数据集与私有池（Phase 2） | 兑现已预留的 `Dataset` CRD 与 `PoolPurposeTenantManaged`，支持团队自助发布 | `api/v1alpha1`、`internal/controller`、`internal/webhook`、`charts/` | 新增 CRD | 阶段三 |
+| **P2** | F8 | Workload 模板预校验与跨池迁移引导 | 在 Deployment/Job 创建阶段前置暴露挂载错误；提供多池平滑迁移能力 | `internal/webhook`、`cmd/kubectl-datadock`、`docs/` | 向后兼容 | 阶段三 |
 
 ---
 
@@ -249,13 +249,13 @@
 
 ## 4. 迭代路线图建议
 
-建议按以下三个小版本逐步交付，保持每个版本的变更面可控、可回归：
+建议按以下三个阶段逐步交付，保持每个阶段的变更面可控、可回归：
 
-| 版本 | 包含功能 | 核心目标 |
+| 阶段 | 包含功能 | 核心目标 |
 |---|---|---|
-| **`v0.2.0`** | F1（可观测性）、F2（`datadock-publish` 闭环）、F3（Pod 挂载增强） | **生产就绪度提升**：补齐监控告警、自动化数据发布与高频挂载需求，零破坏性变更 |
-| **`v0.3.0`** | F4（PV 拓扑与维护开关）、F5（`kubectl-datadock`）、F6（数据集级访问控制） | **企业治理与排障提效**：适配异构节点池与多团队授权隔离，大幅降低运维成本 |
-| **`v0.4.0`** | F7（租户级 `Dataset` Phase 2）、F8（Workload 预校验与迁移辅助） | **多租户自助化**：补全 `v1alpha1` 预留的租户数据集蓝图，完善全生命周期体验 |
+| **阶段一** | F1（可观测性）、F2（`datadock-publish` 闭环）、F3（Pod 挂载增强） | **生产就绪度提升**：补齐监控告警、自动化数据发布与高频挂载需求，零破坏性变更 |
+| **阶段二** | F4（PV 拓扑与维护开关）、F5（`kubectl-datadock`）、F6（数据集级访问控制） | **企业治理与排障提效**：适配异构节点池与多团队授权隔离，大幅降低运维成本 |
+| **阶段三** | F7（租户级 `Dataset` Phase 2）、F8（Workload 预校验与迁移辅助） | **多租户自助化**：补全 `v1alpha1` 预留的租户数据集蓝图，完善全生命周期体验 |
 
 ---
 
