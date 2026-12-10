@@ -60,6 +60,12 @@ type ClusterDatasetSpec struct {
 	// +required
 	PoolRef string `json:"poolRef"`
 
+	// namespaceSelector optionally restricts which namespaces (within the
+	// pool's selected namespaces) may mount this dataset. When set, the
+	// referenced pool must have allowWholePoolMount set to false.
+	// +optional
+	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
+
 	// defaultVersion is used when a mount request omits the version.
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
@@ -111,6 +117,15 @@ type DatasetVersion struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	FileCount int64 `json:"fileCount,omitempty"`
+
+	// publishedAt records when this version was published.
+	// +optional
+	PublishedAt *metav1.Time `json:"publishedAt,omitempty"`
+
+	// digest is an optional integrity digest (e.g. sha256:...) recorded at publish time.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Digest string `json:"digest,omitempty"`
 }
 
 // Mountable reports whether pods may mount the version.

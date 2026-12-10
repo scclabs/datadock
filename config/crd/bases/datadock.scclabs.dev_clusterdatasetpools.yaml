@@ -57,6 +57,12 @@ spec:
               ClusterDatasetPoolSpec defines a shared read-only storage root that is
               projected into tenant namespaces as one shadow PV/PVC pair per namespace.
             properties:
+              allowWholePoolMount:
+                description: |-
+                  allowWholePoolMount controls whether pods may mount the entire pool root
+                  (either by pool name or "*"). Defaults to true for Public pools; always
+                  false for TenantManaged pools.
+                type: boolean
               capacity:
                 anyOf:
                 - type: integer
@@ -136,9 +142,114 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              nodeAffinity:
+                description: |-
+                  nodeAffinity constrains which nodes can mount shadow PVs from this pool.
+                  Immutable because PersistentVolume.spec.nodeAffinity cannot change.
+                properties:
+                  required:
+                    description: required specifies hard node constraints that must
+                      be met.
+                    properties:
+                      nodeSelectorTerms:
+                        description: Required. A list of node selector terms. The
+                          terms are ORed.
+                        items:
+                          description: |-
+                            A null or empty node selector term matches no objects. The requirements of
+                            them are ANDed.
+                            The TopologySelectorTerm type implements a subset of the NodeSelectorTerm.
+                          properties:
+                            matchExpressions:
+                              description: A list of node selector requirements by
+                                node's labels.
+                              items:
+                                description: |-
+                                  A node selector requirement is a selector that contains values, a key, and an operator
+                                  that relates the key and values.
+                                properties:
+                                  key:
+                                    description: The label key that the selector applies
+                                      to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      Represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      An array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. If the operator is Gt or Lt, the values
+                                      array must have a single element, which will be interpreted as an integer.
+                                      This array is replaced during a strategic merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            matchFields:
+                              description: A list of node selector requirements by
+                                node's fields.
+                              items:
+                                description: |-
+                                  A node selector requirement is a selector that contains values, a key, and an operator
+                                  that relates the key and values.
+                                properties:
+                                  key:
+                                    description: The label key that the selector applies
+                                      to.
+                                    type: string
+                                  operator:
+                                    description: |-
+                                      Represents a key's relationship to a set of values.
+                                      Valid operators are In, NotIn, Exists, DoesNotExist. Gt, and Lt.
+                                    type: string
+                                  values:
+                                    description: |-
+                                      An array of string values. If the operator is In or NotIn,
+                                      the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                      the values array must be empty. If the operator is Gt or Lt, the values
+                                      array must have a single element, which will be interpreted as an integer.
+                                      This array is replaced during a strategic merge patch.
+                                    items:
+                                      type: string
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - key
+                                - operator
+                                type: object
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    required:
+                    - nodeSelectorTerms
+                    type: object
+                    x-kubernetes-map-type: atomic
+                type: object
+                x-kubernetes-validations:
+                - message: nodeAffinity is immutable
+                  rule: self == oldSelf
+              paused:
+                description: |-
+                  paused stops the controller from projecting or cleaning up shadow volumes
+                  for this pool.
+                type: boolean
               purpose:
                 default: Public
-                description: purpose of the pool. Only Public is accepted in v1alpha1.
+                description: |-
+                  purpose of the pool. Public pools serve ClusterDatasets; TenantManaged
+                  pools serve namespace-scoped Datasets with per-namespace isolation.
                 enum:
                 - Public
                 - TenantManaged
@@ -240,6 +351,22 @@ spec:
                 x-kubernetes-validations:
                 - message: storageClassName is immutable
                   rule: self == oldSelf
+              volumeMetadata:
+                description: |-
+                  volumeMetadata adds extra labels and annotations to projected shadow PVs
+                  and PVCs. Reserved datadock.scclabs.dev/* keys are rejected.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: annotations added to shadow PVs and PVCs.
+                    type: object
+                  labels:
+                    additionalProperties:
+                      type: string
+                    description: labels added to shadow PVs and PVCs.
+                    type: object
+                type: object
             required:
             - capacity
             - namespaceSelector

@@ -70,3 +70,23 @@ webhooks:
     resources:
     - clusterdatasetpools
   sideEffects: None
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-datadock-scclabs-dev-v1alpha1-dataset
+  failurePolicy: Fail
+  name: vdataset-v1alpha1.datadock.scclabs.dev
+  rules:
+  - apiGroups:
+    - datadock.scclabs.dev
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - datasets
+  sideEffects: None

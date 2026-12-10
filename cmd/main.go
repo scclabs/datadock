@@ -76,6 +76,7 @@ type options struct {
 	kubeAPIQPS                       float64
 	kubeAPIBurst                     int
 	maxConcurrentReconciles          int
+	workloadValidationMode           string
 }
 
 func main() {
@@ -103,6 +104,8 @@ func main() {
 	flag.IntVar(&o.kubeAPIBurst, "kube-api-burst", 100, "Maximum burst for throttle from this client.")
 	flag.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
 		"Maximum concurrent reconciles for the pool controller.")
+	flag.StringVar(&o.workloadValidationMode, "workload-validation-mode", string(webhookv1.WorkloadValidationWarn),
+		"Validation mode for workload templates (Deployment/StatefulSet/DaemonSet/Job/CronJob): warn or enforce.")
 	zapOpts := zap.Options{}
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -174,6 +177,13 @@ func run(o options) error {
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup clusterdataset controller: %w", err)
 	}
+	if err := (&controller.DatasetReconciler{
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		MaxConcurrentReconciles: max(o.maxConcurrentReconciles*2, 8),
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup dataset controller: %w", err)
+	}
 
 	certsReady := make(chan struct{})
 	if webhooksEnabled && o.certRotation {
@@ -203,7 +213,7 @@ func run(o options) error {
 		// registered (which starts the server) only once certificates exist.
 		go func() {
 			<-certsReady
-			if err := setupWebhooks(mgr, excluded); err != nil {
+			if err := setupWebhooks(mgr, excluded, webhookv1.WorkloadValidationMode(o.workloadValidationMode)); err != nil {
 				setupLog.Error(err, "Failed to set up webhooks")
 				os.Exit(1)
 			}
@@ -234,15 +244,21 @@ func run(o options) error {
 	return mgr.Start(ctx)
 }
 
-func setupWebhooks(mgr ctrl.Manager, excluded selection.Excluded) error {
+func setupWebhooks(mgr ctrl.Manager, excluded selection.Excluded, workloadMode webhookv1.WorkloadValidationMode) error {
 	if err := webhookv1alpha1.SetupClusterDatasetPoolWebhookWithManager(mgr); err != nil {
 		return fmt.Errorf("setup pool webhook: %w", err)
 	}
 	if err := webhookv1alpha1.SetupClusterDatasetWebhookWithManager(mgr); err != nil {
+		return fmt.Errorf("setup clusterdataset webhook: %w", err)
+	}
+	if err := webhookv1alpha1.SetupDatasetWebhookWithManager(mgr, excluded); err != nil {
 		return fmt.Errorf("setup dataset webhook: %w", err)
 	}
 	if err := webhookv1.SetupPodWebhookWithManager(mgr, excluded); err != nil {
 		return fmt.Errorf("setup pod webhook: %w", err)
+	}
+	if err := webhookv1.SetupWorkloadWebhookWithManager(mgr, excluded, workloadMode); err != nil {
+		return fmt.Errorf("setup workload webhook: %w", err)
 	}
 	return nil
 }

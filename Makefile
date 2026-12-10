@@ -77,9 +77,10 @@ helm-lint: ## Lint and render the Helm chart.
 ##@ Build
 
 .PHONY: build
-build: manifests generate fmt vet ## Build manager and datadock-publish binaries.
+build: manifests generate fmt vet ## Build manager, datadock-publish and kubectl-datadock binaries.
 	go build -o bin/manager ./cmd/main.go
 	go build -o bin/datadock-publish ./cmd/datadock-publish
+	go build -o bin/kubectl-datadock ./cmd/kubectl-datadock
 
 .PHONY: run
 run: manifests generate fmt vet ## Run the manager from your host (webhooks disabled).

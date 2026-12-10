@@ -26,6 +26,12 @@ crds:
 webhook:
   port: 9443
   timeoutSeconds: 5
+  workloadValidation:
+    # Enables pre-validation of datadock.scclabs.dev/mounts on Deployment,
+    # StatefulSet, DaemonSet, Job, and CronJob pod templates.
+    enabled: false
+    # warn: allow creation with admission warnings; enforce: deny invalid templates.
+    mode: warn
   certManager:
     # false: the built-in cert-controller issues, rotates and injects a
     # self-signed certificate. true: cert-manager issues it from a
@@ -55,9 +61,17 @@ rbac:
     bindAuthenticated: false
 
 metrics:
-  # Serves controller-runtime metrics over HTTPS on :8443 with authn/authz.
+  # Serves controller-runtime and datadock business metrics over HTTPS on :8443 with authn/authz.
   enabled: false
   port: 8443
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    additionalLabels: {}
+    insecureSkipVerify: true
+  prometheusRule:
+    enabled: false
+    additionalLabels: {}
 
 logLevel: info
 

@@ -231,12 +231,146 @@ var _ = Describe("Pod mutator", Ordered, func() {
 })
 
 var _ = Describe("CRD validating webhooks", func() {
-	It("rejects tenant-managed pools for now", func() {
-		p := pool("tenant-pool")
+	It("validates tenant-managed pools and CSI isolation placeholders", func() {
+		p := pool("tenant-nfs-pool")
 		p.Spec.Purpose = datadockv1alpha1.PoolPurposeTenantManaged
-		err := k8sClient.Create(ctx, p)
+		Expect(k8sClient.Create(ctx, p)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, p) })
+
+		badCSI := pool("tenant-csi-no-ns")
+		badCSI.Spec.Purpose = datadockv1alpha1.PoolPurposeTenantManaged
+		badCSI.Spec.Source = datadockv1alpha1.PoolVolumeSource{CSI: &datadockv1alpha1.CSIPoolSource{
+			Driver:           "cephfs.csi.ceph.com",
+			VolumeAttributes: map[string]string{"rootPath": "/shared"},
+		}}
+		err := k8sClient.Create(ctx, badCSI)
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("not supported yet"))
+		Expect(err.Error()).To(ContainSubstring("{namespace}"))
+	})
+
+	It("enforces subPath, custom envName, disableEnv, restricted dataset access, and tenant Dataset mounts", func() {
+		testNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "feat-tenant", Labels: map[string]string{selLabel: "true"}}}
+		Expect(k8sClient.Create(ctx, testNS)).To(Succeed())
+
+		openPool := pool("feat-open-pub")
+		Expect(k8sClient.Create(ctx, openPool)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, openPool) })
+
+		openDS := &datadockv1alpha1.ClusterDataset{
+			ObjectMeta: metav1.ObjectMeta{Name: "feat-open-ds"},
+			Spec: datadockv1alpha1.ClusterDatasetSpec{
+				DisplayName:    "Open DS",
+				PoolRef:        "feat-open-pub",
+				DefaultVersion: "v1",
+				Versions:       []datadockv1alpha1.DatasetVersion{{Version: "v1", State: datadockv1alpha1.VersionStateReady}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, openDS)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, openDS) })
+
+		restrictedPool := pool("restricted-pub")
+		allowWhole := false
+		restrictedPool.Spec.AllowWholePoolMount = &allowWhole
+		Expect(k8sClient.Create(ctx, restrictedPool)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, restrictedPool) })
+
+		// Whole-pool mount on restrictedPool is denied.
+		wp := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "wp-", Namespace: "feat-tenant",
+				Annotations: map[string]string{datadockv1alpha1.AnnotationMounts: `[{"pool":"restricted-pub","mountPath":"/all"}]`},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
+		}
+		err := k8sClient.Create(ctx, wp)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("does not allow whole-pool mounts"))
+
+		// Dataset with namespaceSelector on a pool with allowWholePoolMount=true is rejected.
+		badDS := &datadockv1alpha1.ClusterDataset{
+			ObjectMeta: metav1.ObjectMeta{Name: "restricted-on-open"},
+			Spec: datadockv1alpha1.ClusterDatasetSpec{
+				DisplayName:       "Restricted",
+				PoolRef:           "feat-open-pub",
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "gold"}},
+				Versions:          []datadockv1alpha1.DatasetVersion{{Version: "v1", State: datadockv1alpha1.VersionStateReady}},
+			},
+		}
+		err = k8sClient.Create(ctx, badDS)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("allowWholePoolMount=false"))
+
+		// Dataset with namespaceSelector on restrictedPool succeeds; non-matching ns is denied.
+		goodDS := &datadockv1alpha1.ClusterDataset{
+			ObjectMeta: metav1.ObjectMeta{Name: "restricted-ds"},
+			Spec: datadockv1alpha1.ClusterDatasetSpec{
+				DisplayName:       "Restricted",
+				PoolRef:           "restricted-pub",
+				DefaultVersion:    "v1",
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"tier": "gold"}},
+				Versions:          []datadockv1alpha1.DatasetVersion{{Version: "v1", State: datadockv1alpha1.VersionStateReady}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, goodDS)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, goodDS) })
+
+		deniedPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "denied-", Namespace: "feat-tenant",
+				Annotations: map[string]string{datadockv1alpha1.AnnotationMounts: `[{"name":"restricted-ds","mountPath":"/d"}]`},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
+		}
+		err = k8sClient.Create(ctx, deniedPod)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("not accessible"))
+
+		// SubPath + custom envName + disableEnv on standard public dataset.
+		subPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "sub-", Namespace: "feat-tenant",
+				Annotations: map[string]string{
+					datadockv1alpha1.AnnotationMounts: `[{"name":"feat-open-ds","version":"v1","subPath":"train/en","mountPath":"/data/train","envName":"MY_TRAIN"},{"name":"feat-open-ds","version":"v1","subPath":"val/en","mountPath":"/data/val","disableEnv":true}]`,
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
+		}
+		Expect(k8sClient.Create(ctx, subPod)).To(Succeed())
+		Expect(subPod.Spec.Containers[0].VolumeMounts).To(HaveLen(2))
+		Expect(subPod.Spec.Containers[0].VolumeMounts[0].SubPath).To(Equal("feat-open-ds/v1/train/en"))
+		Expect(subPod.Spec.Containers[0].VolumeMounts[1].SubPath).To(Equal("feat-open-ds/v1/val/en"))
+		Expect(subPod.Spec.Containers[0].Env).To(Equal([]corev1.EnvVar{{Name: "MY_TRAIN", Value: "/data/train"}}))
+
+		// Tenant-managed Dataset mount.
+		tPool := pool("tenant-mount-pool")
+		tPool.Spec.Purpose = datadockv1alpha1.PoolPurposeTenantManaged
+		Expect(k8sClient.Create(ctx, tPool)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, tPool) })
+
+		tDS := &datadockv1alpha1.Dataset{
+			ObjectMeta: metav1.ObjectMeta{Name: "private-corpus", Namespace: "feat-tenant"},
+			Spec: datadockv1alpha1.DatasetSpec{
+				DisplayName:    "Private Corpus",
+				PoolRef:        "tenant-mount-pool",
+				DefaultVersion: "v1",
+				Versions:       []datadockv1alpha1.DatasetVersion{{Version: "v1", State: datadockv1alpha1.VersionStateReady}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, tDS)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, tDS) })
+
+		tPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "tenant-", Namespace: "feat-tenant",
+				Annotations: map[string]string{
+					datadockv1alpha1.AnnotationMounts: `[{"kind":"Dataset","name":"private-corpus","mountPath":"/data/priv"}]`,
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "busybox"}}},
+		}
+		Expect(k8sClient.Create(ctx, tPod)).To(Succeed())
+		Expect(tPod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName).To(Equal("datadock-pool-tenant-mount-pool"))
+		Expect(tPod.Spec.Containers[0].VolumeMounts[0].SubPath).To(Equal("private-corpus/v1"))
 	})
 
 	It("rejects unknown volume handle placeholders", func() {

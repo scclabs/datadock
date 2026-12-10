@@ -42,6 +42,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
+	"github.com/scclabs/datadock/internal/metrics"
 	"github.com/scclabs/datadock/internal/naming"
 	"github.com/scclabs/datadock/internal/projector"
 	"github.com/scclabs/datadock/internal/selection"
@@ -55,6 +56,8 @@ const (
 
 	maxFailedNamespaces    = 20
 	defaultPoolConcurrency = 4
+	reasonPaused           = "Paused"
+	reasonActive           = "Active"
 )
 
 // ClusterDatasetPoolReconciler projects pools into namespaces as shadow PV/PVC pairs.
@@ -70,6 +73,7 @@ type ClusterDatasetPoolReconciler struct {
 // +kubebuilder:rbac:groups=datadock.scclabs.dev,resources=clusterdatasetpools/status,verbs=get;patch
 // +kubebuilder:rbac:groups=datadock.scclabs.dev,resources=clusterdatasetpools/finalizers,verbs=update
 // +kubebuilder:rbac:groups=datadock.scclabs.dev,resources=clusterdatasets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=datadock.scclabs.dev,resources=datasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
@@ -83,6 +87,7 @@ func (r *ClusterDatasetPoolReconciler) Reconcile(ctx context.Context, req ctrl.R
 	if err := r.Get(ctx, req.NamespacedName, pool); err != nil {
 		if apierrors.IsNotFound(err) {
 			// The pool is gone; remove anything still labelled with it.
+			metrics.DeletePoolMetrics(req.Name)
 			_, err := r.cleanupOrphans(ctx, req.Name, nil)
 			return ctrl.Result{}, err
 		}
@@ -99,6 +104,13 @@ func (r *ClusterDatasetPoolReconciler) Reconcile(ctx context.Context, req ctrl.R
 		if err := r.Patch(ctx, pool, patch); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+
+	if pool.Spec.Paused {
+		return ctrl.Result{}, r.setStatus(ctx, pool, statusInput{
+			projected: pool.Status.ProjectedNamespaces,
+			paused:    true,
+		})
 	}
 
 	desired, desiredSet, err := r.desiredNamespaces(ctx, pool)
@@ -131,7 +143,7 @@ func (r *ClusterDatasetPoolReconciler) Reconcile(ctx context.Context, req ctrl.R
 		bound, err := r.ensureProjection(ctx, pool, ns, pvName, wantClaimName, wantMountOpts, pvByName[pvName], pvcByNS[ns])
 		if err != nil {
 			log.Error(err, "Failed to project pool", "namespace", ns)
-			r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, "ProjectionFailed", "Project",
+			r.recordEvent(pool, corev1.EventTypeWarning, "ProjectionFailed", "Project",
 				"namespace %s: %v", ns, err)
 			in.failed = append(in.failed, ns)
 			continue
@@ -147,9 +159,16 @@ func (r *ClusterDatasetPoolReconciler) Reconcile(ctx context.Context, req ctrl.R
 	return ctrl.Result{}, r.setStatus(ctx, pool, in)
 }
 
+func (r *ClusterDatasetPoolReconciler) recordEvent(obj runtime.Object, eventtype, reason, action, msgFmt string, args ...any) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(obj, nil, eventtype, reason, action, msgFmt, args...)
+	}
+}
+
 // desiredNamespaces lists the namespaces the pool must be projected into.
 func (r *ClusterDatasetPoolReconciler) desiredNamespaces(ctx context.Context, pool *datadockv1alpha1.ClusterDatasetPool) ([]string, map[string]struct{}, error) {
-	if pool.EffectivePurpose() != datadockv1alpha1.PoolPurposePublic {
+	purpose := pool.EffectivePurpose()
+	if purpose != datadockv1alpha1.PoolPurposePublic && purpose != datadockv1alpha1.PoolPurposeTenantManaged {
 		return nil, nil, nil
 	}
 	sel, err := selection.PoolSelector(pool)
@@ -233,9 +252,10 @@ func (r *ClusterDatasetPoolReconciler) ensureProjection(
 	if !isReadOnlyMany(pvc.Spec.AccessModes) {
 		return false, fmt.Errorf("PersistentVolumeClaim %s/%s has unexpected accessModes %v", ns, pvc.Name, pvc.Spec.AccessModes)
 	}
-	if !hasExpectedLabels(pvc.Labels, pool.Name, ns) {
+	wantLabels := expectedLabels(pool, ns)
+	if !maps.Equal(pvc.Labels, wantLabels) {
 		patch := client.MergeFrom(pvc.DeepCopy())
-		pvc.Labels = expectedLabels(pool.Name, ns)
+		pvc.Labels = wantLabels
 		if err := r.Patch(ctx, pvc, patch); err != nil {
 			return false, err
 		}
@@ -264,7 +284,8 @@ func (r *ClusterDatasetPoolReconciler) repairPV(
 		return fmt.Errorf("PersistentVolume %s is being deleted", pv.Name)
 	}
 
-	labelsChanged := !hasExpectedLabels(pv.Labels, pool.Name, ns)
+	wantLabels := expectedLabels(pool, ns)
+	labelsChanged := !maps.Equal(pv.Labels, wantLabels)
 	mountOptsChanged := !slices.Equal(pv.Spec.MountOptions, wantMountOpts)
 	reclaimChanged := pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain
 	accessModesChanged := !isReadOnlyMany(pv.Spec.AccessModes)
@@ -279,7 +300,7 @@ func (r *ClusterDatasetPoolReconciler) repairPV(
 
 	patch := client.MergeFrom(pv.DeepCopy())
 	if labelsChanged {
-		pv.Labels = expectedLabels(pool.Name, ns)
+		pv.Labels = wantLabels
 	}
 	if mountOptsChanged {
 		pv.Spec.MountOptions = slices.Clone(wantMountOpts)
@@ -303,50 +324,51 @@ func (r *ClusterDatasetPoolReconciler) repairPV(
 		pv.Spec.ClaimRef.UID = ""
 		pv.Spec.ClaimRef.ResourceVersion = ""
 	}
-	return r.Patch(ctx, pv, patch)
+	if err := r.Patch(ctx, pv, patch); err != nil {
+		return err
+	}
+	if refStaleUID {
+		r.recordEvent(pool, corev1.EventTypeNormal, "PVRebound", "Repair",
+			"Re-armed Released PersistentVolume %s for namespace %s", pv.Name, ns)
+	} else {
+		r.recordEvent(pool, corev1.EventTypeNormal, "PVDriftRepaired", "Repair",
+			"Repaired spec or label drift on PersistentVolume %s for namespace %s", pv.Name, ns)
+	}
+	return nil
 }
 
 func isReadOnlyMany(modes []corev1.PersistentVolumeAccessMode) bool {
 	return len(modes) == 1 && modes[0] == corev1.ReadOnlyMany
 }
 
-func hasExpectedLabels(lbls map[string]string, pool, ns string) bool {
-	return len(lbls) == 3 &&
-		lbls[datadockv1alpha1.LabelManaged] == datadockv1alpha1.LabelManagedValue &&
-		lbls[datadockv1alpha1.LabelPool] == pool &&
-		lbls[datadockv1alpha1.LabelTargetNS] == ns
-}
-
-func expectedLabels(pool, ns string) map[string]string {
-	return map[string]string{
-		datadockv1alpha1.LabelManaged:  datadockv1alpha1.LabelManagedValue,
-		datadockv1alpha1.LabelPool:     pool,
-		datadockv1alpha1.LabelTargetNS: ns,
+func expectedLabels(pool *datadockv1alpha1.ClusterDatasetPool, ns string) map[string]string {
+	out := make(map[string]string, 3)
+	if pool.Spec.VolumeMetadata != nil {
+		maps.Copy(out, pool.Spec.VolumeMetadata.Labels)
 	}
+	out[datadockv1alpha1.LabelManaged] = datadockv1alpha1.LabelManagedValue
+	out[datadockv1alpha1.LabelPool] = pool.Name
+	out[datadockv1alpha1.LabelTargetNS] = ns
+	return out
 }
 
 func samePoolVolumeSource(pool *datadockv1alpha1.ClusterDatasetPool, ns string, src *corev1.PersistentVolumeSource) bool {
-	if pool.Spec.Source.NFS != nil {
-		n := pool.Spec.Source.NFS
-		return src.NFS != nil && src.NFS.Server == n.Server && src.NFS.Path == n.Path && src.NFS.ReadOnly
+	want := projector.ForPool(pool, ns).Source
+	if want.NFS != nil {
+		return src.NFS != nil && src.NFS.Server == want.NFS.Server && src.NFS.Path == want.NFS.Path && src.NFS.ReadOnly
 	}
-	if pool.Spec.Source.CSI != nil {
-		c := pool.Spec.Source.CSI
-		if src.CSI == nil || !src.CSI.ReadOnly || src.CSI.Driver != c.Driver || src.CSI.FSType != c.FSType {
+	if want.CSI != nil {
+		if src.CSI == nil || !src.CSI.ReadOnly || src.CSI.Driver != want.CSI.Driver || src.CSI.FSType != want.CSI.FSType {
 			return false
 		}
-		tmpl := c.VolumeHandleTemplate
-		if tmpl == "" {
-			tmpl = datadockv1alpha1.DefaultVolumeHandleTemplate
-		}
-		if src.CSI.VolumeHandle != naming.VolumeHandle(tmpl, pool.Name, ns) {
+		if src.CSI.VolumeHandle != want.CSI.VolumeHandle {
 			return false
 		}
-		if !maps.Equal(src.CSI.VolumeAttributes, c.VolumeAttributes) {
+		if !maps.Equal(src.CSI.VolumeAttributes, want.CSI.VolumeAttributes) {
 			return false
 		}
-		return equality.Semantic.DeepEqual(src.CSI.NodePublishSecretRef, c.NodePublishSecretRef) &&
-			equality.Semantic.DeepEqual(src.CSI.NodeStageSecretRef, c.NodeStageSecretRef)
+		return equality.Semantic.DeepEqual(src.CSI.NodePublishSecretRef, want.CSI.NodePublishSecretRef) &&
+			equality.Semantic.DeepEqual(src.CSI.NodeStageSecretRef, want.CSI.NodeStageSecretRef)
 	}
 	return false
 }
@@ -428,17 +450,26 @@ func (r *ClusterDatasetPoolReconciler) reconcileDelete(ctx context.Context, pool
 	if err := r.List(ctx, datasets, client.MatchingFields{PoolRefIndex: pool.Name}); err != nil {
 		return ctrl.Result{}, err
 	}
-	if n := len(datasets.Items); n > 0 {
+	tenantDatasets := &datadockv1alpha1.DatasetList{}
+	if err := r.List(ctx, tenantDatasets, client.MatchingFields{PoolRefIndex: pool.Name}); err != nil {
+		return ctrl.Result{}, err
+	}
+	if n := len(datasets.Items) + len(tenantDatasets.Items); n > 0 {
 		names := make([]string, 0, n)
 		for _, d := range datasets.Items {
 			names = append(names, d.Name)
 		}
+		for _, d := range tenantDatasets.Items {
+			names = append(names, d.Namespace+"/"+d.Name)
+		}
 		slices.Sort(names)
+		msg := fmt.Sprintf("%d dataset(s) still reference the pool: %v", n, names)
+		r.recordEvent(pool, corev1.EventTypeWarning, "DeletionBlocked", "Delete", "%s", msg)
 		return ctrl.Result{}, r.patchConditions(ctx, pool, metav1.Condition{
 			Type:    datadockv1alpha1.PoolConditionDeletionBlocked,
 			Status:  metav1.ConditionTrue,
 			Reason:  "DatasetsReferencePool",
-			Message: fmt.Sprintf("%d ClusterDataset(s) still reference the pool: %v", n, names),
+			Message: msg,
 		})
 	}
 
@@ -448,14 +479,17 @@ func (r *ClusterDatasetPoolReconciler) reconcileDelete(ctx context.Context, pool
 	}
 	if remainingCount > 0 {
 		// Wait for claims held by running pods; the PVC watch requeues us.
+		msg := fmt.Sprintf("waiting for %d shadow PersistentVolumeClaim(s) to be released", remainingCount)
+		r.recordEvent(pool, corev1.EventTypeWarning, "DeletionBlocked", "Delete", "%s", msg)
 		return ctrl.Result{}, r.patchConditions(ctx, pool, metav1.Condition{
 			Type:    datadockv1alpha1.PoolConditionDeletionBlocked,
 			Status:  metav1.ConditionTrue,
 			Reason:  "ClaimsInUse",
-			Message: fmt.Sprintf("waiting for %d shadow PersistentVolumeClaim(s) to be released", remainingCount),
+			Message: msg,
 		})
 	}
 
+	metrics.DeletePoolMetrics(pool.Name)
 	patch := client.MergeFrom(pool.DeepCopy())
 	controllerutil.RemoveFinalizer(pool, datadockv1alpha1.FinalizerPoolProtection)
 	return ctrl.Result{}, r.Patch(ctx, pool, patch)
@@ -464,6 +498,7 @@ func (r *ClusterDatasetPoolReconciler) reconcileDelete(ctx context.Context, pool
 type statusInput struct {
 	projected int32
 	failed    []string
+	paused    bool
 	err       error
 }
 
@@ -479,21 +514,37 @@ func (r *ClusterDatasetPoolReconciler) setStatus(ctx context.Context, pool *data
 
 	ready := metav1.Condition{Type: datadockv1alpha1.PoolConditionReady, ObservedGeneration: pool.Generation}
 	degraded := metav1.Condition{Type: datadockv1alpha1.PoolConditionDegraded, ObservedGeneration: pool.Generation}
+	pausedCond := metav1.Condition{Type: datadockv1alpha1.PoolConditionPaused, ObservedGeneration: pool.Generation}
 	switch {
+	case in.paused:
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, reasonPaused, "reconciliation is paused by spec.paused"
+		degraded.Status, degraded.Reason, degraded.Message = metav1.ConditionFalse, reasonPaused, ""
+		pausedCond.Status, pausedCond.Reason, pausedCond.Message = metav1.ConditionTrue, reasonPaused, "reconciliation is paused by spec.paused"
 	case in.err != nil:
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, "InvalidSpec", in.err.Error()
 		degraded.Status, degraded.Reason, degraded.Message = metav1.ConditionTrue, "InvalidSpec", in.err.Error()
+		pausedCond.Status, pausedCond.Reason, pausedCond.Message = metav1.ConditionFalse, reasonActive, ""
 	case len(in.failed) > 0:
 		msg := fmt.Sprintf("projection failed in %d namespace(s); see events", len(in.failed))
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, "ProjectionFailed", msg
 		degraded.Status, degraded.Reason, degraded.Message = metav1.ConditionTrue, "ProjectionFailed", msg
+		pausedCond.Status, pausedCond.Reason, pausedCond.Message = metav1.ConditionFalse, reasonActive, ""
 	default:
 		ready.Status, ready.Reason, ready.Message = metav1.ConditionTrue, "Projected", "all selected namespaces are projected"
 		degraded.Status, degraded.Reason, degraded.Message = metav1.ConditionFalse, "Projected", ""
+		pausedCond.Status, pausedCond.Reason, pausedCond.Message = metav1.ConditionFalse, reasonActive, ""
 	}
 	meta.SetStatusCondition(&pool.Status.Conditions, ready)
 	meta.SetStatusCondition(&pool.Status.Conditions, degraded)
+	if in.paused {
+		meta.SetStatusCondition(&pool.Status.Conditions, pausedCond)
+	} else {
+		meta.RemoveStatusCondition(&pool.Status.Conditions, datadockv1alpha1.PoolConditionPaused)
+	}
 	meta.RemoveStatusCondition(&pool.Status.Conditions, datadockv1alpha1.PoolConditionDeletionBlocked)
+
+	metrics.ObservePoolStatus(pool.Name, int(in.projected), len(in.failed), ready.Status == metav1.ConditionTrue)
+
 	if equality.Semantic.DeepEqual(oldStatus, pool.Status) {
 		return in.err
 	}
@@ -538,8 +589,15 @@ func (r *ClusterDatasetPoolReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		return nil
 	})
 	byPoolRef := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
-		if d, ok := obj.(*datadockv1alpha1.ClusterDataset); ok && d.Spec.PoolRef != "" {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: d.Spec.PoolRef}}}
+		switch d := obj.(type) {
+		case *datadockv1alpha1.ClusterDataset:
+			if d.Spec.PoolRef != "" {
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: d.Spec.PoolRef}}}
+			}
+		case *datadockv1alpha1.Dataset:
+			if d.Spec.PoolRef != "" {
+				return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: d.Spec.PoolRef}}}
+			}
 		}
 		return nil
 	})
@@ -555,6 +613,7 @@ func (r *ClusterDatasetPoolReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Watches(&corev1.PersistentVolume{}, byPoolLabel, builder.WithPredicates(managedPVPredicate())).
 		Watches(&corev1.PersistentVolumeClaim{}, byPoolLabel, builder.WithPredicates(managedPVCPredicate())).
 		Watches(&datadockv1alpha1.ClusterDataset{}, byPoolRef, builder.WithPredicates(deleteOnlyPredicate())).
+		Watches(&datadockv1alpha1.Dataset{}, byPoolRef, builder.WithPredicates(deleteOnlyPredicate())).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: concurrency}).
 		Named("clusterdatasetpool").
 		Complete(r)

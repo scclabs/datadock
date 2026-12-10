@@ -46,6 +46,7 @@ rules:
   resources:
   - clusterdatasetpools/status
   - clusterdatasets/status
+  - datasets/status
   verbs:
   - get
   - patch
@@ -53,6 +54,7 @@ rules:
   - datadock.scclabs.dev
   resources:
   - clusterdatasets
+  - datasets
   verbs:
   - get
   - list

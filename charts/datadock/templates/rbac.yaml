@@ -141,8 +141,25 @@ metadata:
     {{- include "datadock.labels" . | nindent 4 }}
 rules:
   - apiGroups: [datadock.scclabs.dev]
-    resources: [clusterdatasetpools, clusterdatasets]
+    resources: [clusterdatasetpools, clusterdatasets, datasets]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [datadock.scclabs.dev]
-    resources: [clusterdatasetpools/status, clusterdatasets/status]
+    resources: [clusterdatasetpools/status, clusterdatasets/status, datasets/status]
+    verbs: [get]
+---
+# For tenants managing namespace-scoped Datasets in their own namespaces.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "datadock.fullname" . }}-tenant-dataset-editor
+  labels:
+    {{- include "datadock.labels" . | nindent 4 }}
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups: [datadock.scclabs.dev]
+    resources: [datasets]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [datadock.scclabs.dev]
+    resources: [datasets/status]
     verbs: [get]

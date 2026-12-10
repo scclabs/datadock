@@ -68,8 +68,19 @@ type MountRequest struct {
 	// at <mountPath>/<pool>.
 	Pool string `json:"pool,omitempty"`
 
+	// SubPath mounts a relative subdirectory inside a dataset version.
+	// Only valid for dataset mounts (not whole-pool mounts).
+	SubPath string `json:"subPath,omitempty"`
+
 	// MountPath is the absolute path inside the containers.
 	MountPath string `json:"mountPath"`
+
+	// EnvName overrides the generated environment variable name.
+	// Mutually exclusive with DisableEnv and wildcard pool mounts.
+	EnvName string `json:"envName,omitempty"`
+
+	// DisableEnv skips environment variable injection for this mount.
+	DisableEnv bool `json:"disableEnv,omitempty"`
 
 	// ContainerNames limits injection. Empty means every entry of
 	// spec.containers; init containers are only injected when listed.
@@ -78,7 +89,7 @@ type MountRequest struct {
 
 // ResolvedMount is one entry of the AnnotationResolved array.
 type ResolvedMount struct {
-	// Kind is Pool or ClusterDataset.
+	// Kind is Pool, ClusterDataset, or Dataset.
 	Kind      string `json:"kind"`
 	Name      string `json:"name,omitempty"`
 	Version   string `json:"version,omitempty"`

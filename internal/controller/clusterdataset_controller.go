@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	datadockv1alpha1 "github.com/scclabs/datadock/api/v1alpha1"
+	"github.com/scclabs/datadock/internal/metrics"
 )
 
 const defaultDatasetConcurrency = 8
@@ -55,17 +56,29 @@ type ClusterDatasetReconciler struct {
 // Reconcile updates the status of one ClusterDataset.
 func (r *ClusterDatasetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	ds := &datadockv1alpha1.ClusterDataset{}
+	metricKey := "ClusterDataset/" + req.Name
 	if err := r.Get(ctx, req.NamespacedName, ds); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			metrics.DeleteDatasetVersions(metricKey)
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, err
 	}
 	oldStatus := *ds.Status.DeepCopy()
 
 	var ready int32
+	stateCounts := make(map[string]int, 3)
 	for _, v := range ds.Spec.Versions {
+		state := string(v.State)
+		if state == "" {
+			state = string(datadockv1alpha1.VersionStatePreparing)
+		}
+		stateCounts[state]++
 		if v.Mountable() {
 			ready++
 		}
 	}
+	metrics.ObserveDatasetVersions(metricKey, ds.Spec.PoolRef, stateCounts)
 	ds.Status.ReadyVersions = ready
 	ds.Status.ObservedGeneration = ds.Generation
 
@@ -161,13 +174,23 @@ func PoolLabelValue(obj client.Object) []string {
 
 // PoolRefValue extracts spec.poolRef for field indexing.
 func PoolRefValue(obj client.Object) []string {
-	return []string{obj.(*datadockv1alpha1.ClusterDataset).Spec.PoolRef}
+	switch d := obj.(type) {
+	case *datadockv1alpha1.ClusterDataset:
+		return []string{d.Spec.PoolRef}
+	case *datadockv1alpha1.Dataset:
+		return []string{d.Spec.PoolRef}
+	default:
+		return nil
+	}
 }
 
-// IndexPoolRef registers the controller field indexes (ClusterDataset spec.poolRef
-// and managed PV/PVC pool label indexes).
+// IndexPoolRef registers the controller field indexes (ClusterDataset and Dataset
+// spec.poolRef, and managed PV/PVC pool label indexes).
 func IndexPoolRef(ctx context.Context, mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &datadockv1alpha1.ClusterDataset{}, PoolRefIndex, PoolRefValue); err != nil {
+		return err
+	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &datadockv1alpha1.Dataset{}, PoolRefIndex, PoolRefValue); err != nil {
 		return err
 	}
 	if err := mgr.GetFieldIndexer().IndexField(ctx, &corev1.PersistentVolume{}, PoolLabelIndex, PoolLabelValue); err != nil {
