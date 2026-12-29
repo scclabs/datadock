@@ -58,12 +58,6 @@ admissionPolicy:
   exemptGroups:
     - system:masters
 
-rbac:
-  datasetViewer:
-    # Binds the dataset viewer ClusterRole to system:authenticated so every
-    # user can list public datasets.
-    bindAuthenticated: false
-
 metrics:
   # Serves controller-runtime and datadock business metrics over HTTPS on :8443 with authn/authz.
   enabled: false
