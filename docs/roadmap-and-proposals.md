@@ -219,7 +219,7 @@
    - Shadow PV 投影：针对 `PoolPurposeTenantManaged` 的 Pool，为每个匹配 Namespace 投影的 Shadow PV 其后端子路径精确指向 `<root>/<namespace>`（对于 NFS 为 `path + "/" + namespace`；对于 CSI 可在 `volumeAttributes` 模板中支持 `{namespace}` 占位符，如 CephFS `rootPath: /tenants/{namespace}`），从存储层彻底隔离跨租户访问。
 2. **Webhook 与 RBAC 联动**：
    - Pod Mutating Webhook 解析 `{"kind": "Dataset", "name": "my-data", "version": "v1", "mountPath": "/data/my"}` 时，在 `req.Namespace` 下查询 `Dataset` 对象，遵循既定原则“不跨 `kind` 回退”；
-   - Chart 新增 `datadock-tenant-dataset-editor` 聚合 ClusterRole，允许租户在自己的 Namespace 内管理 `Dataset` CR。
+   - 遵循轻量算子职责边界，Chart 仅保留算子、管理员与发布 CLI 角色（`manager` / `webhook-config` / `admin` / `publisher`）；租户对 Namespace 级 `Dataset` CR 的读写权限及公共目录（`ClusterDataset` / `ClusterDatasetPool`）的只读权限由外部 RBAC 或上层平台统一配置（例如通过 `workspace` 的 `rbac.extraAggregatedRoles`）。
 3. **`datadock-publish` 扩展**：
    - 支持 `--namespace NS` 参数，以操作 `Dataset` CR 及 `<root>/staging/<ns>/<dataset>/<version>` → `<root>/published/<ns>/<dataset>/<version>`。
 

@@ -102,36 +102,6 @@ subjects:
     name: {{ include "datadock.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 ---
-# Read-only access to the dataset catalog. Pools and datasets are cluster
-# scoped, so a namespaced RoleBinding to "view" does not grant it.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "datadock.fullname" . }}-dataset-viewer
-  labels:
-    {{- include "datadock.labels" . | nindent 4 }}
-rules:
-  - apiGroups: [datadock.scclabs.dev]
-    resources: [clusterdatasetpools, clusterdatasets]
-    verbs: [get, list, watch]
-{{- if .Values.rbac.datasetViewer.bindAuthenticated }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: {{ include "datadock.fullname" . }}-dataset-viewer
-  labels:
-    {{- include "datadock.labels" . | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ include "datadock.fullname" . }}-dataset-viewer
-subjects:
-  - apiGroup: rbac.authorization.k8s.io
-    kind: Group
-    name: system:authenticated
-{{- end }}
----
 # For platform administrators and the console backend.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -145,23 +115,6 @@ rules:
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [datadock.scclabs.dev]
     resources: [clusterdatasetpools/status, clusterdatasets/status, datasets/status]
-    verbs: [get]
----
-# For tenants managing namespace-scoped Datasets in their own namespaces.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ include "datadock.fullname" . }}-tenant-dataset-editor
-  labels:
-    {{- include "datadock.labels" . | nindent 4 }}
-    rbac.authorization.k8s.io/aggregate-to-edit: "true"
-    rbac.authorization.k8s.io/aggregate-to-admin: "true"
-rules:
-  - apiGroups: [datadock.scclabs.dev]
-    resources: [datasets]
-    verbs: [get, list, watch, create, update, patch, delete]
-  - apiGroups: [datadock.scclabs.dev]
-    resources: [datasets/status]
     verbs: [get]
 ---
 # Minimal permissions for datadock-publish jobs (publish, verify, sync, unpublish).
